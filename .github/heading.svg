@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 108" role="img" aria-label="Open Archive Protocol">
+  <style>
+    .paper{fill:#faf8f1} .ink{fill:#24231f} .accent{fill:#ae371a}
+    @media(prefers-color-scheme:dark){.paper{fill:#1c1b19} .ink{fill:#eeeae0} .accent{fill:#ef9275}}
+  </style>
+  <rect class="paper" width="960" height="108" rx="5"/>
+  <path class="accent" transform="translate(31 35)" d="M1 11 20 2l19 9-19 9zM1 19l5-2.4 14 6.6 14-6.6 5 2.4-19 9zM1 27l5-2.4 14 6.6 14-6.6 5 2.4-19 9z"/>
+  <text class="ink" x="88" y="66" font-family="Georgia,serif" font-size="36" letter-spacing="-1">Open Archive Protocol</text>
+  <text class="accent" x="925" y="60" text-anchor="end" font-family="monospace" font-size="16" letter-spacing="1.4">02   /   GO IMPLEMENTATION</text>
+</svg>

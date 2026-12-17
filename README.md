@@ -1,8 +1,27 @@
-# `oap-go` — Open Archive Protocol Reference Go Implementation
+<img src="./.github/heading.svg" alt="Open Archive Protocol" width="100%">
 
-**Module Path:** `openarchiveprotocol.org/oap`  
-**Specification Target:** `v0.6-draft.2` (`oap.core@0.5` + `v0.6` Recovery & Distribution Profiles)  
-**License:** `MIT`
+# Go reference implementation
+
+Build the OAP command-line tool to identify files, inspect signed Nostr events, sync a catalog and test checkpoint recovery locally.
+
+[CLI](cmd/oap) · [Core](core) · [Adapters](adapters) · [Conformance tests](conformance_test.go) · [MIT license](LICENSE)
+
+## Quick start
+
+The module `openarchiveprotocol.org/oap` targets **v0.6-draft.2** with v0.5 signed records. Use Go 1.26.10 or later. For the conformance suite, place the spec checkout alongside this one at `../spec`.
+
+```sh
+go test -count=1 ./...
+go build -o bin/oap ./cmd/oap
+./bin/oap version
+./bin/oap blob README.md sha256
+```
+
+To exercise all four anchor modes, key rotation and recovery after a simulated reorganization, run the [recovery test](adapters/recovery/engine/engine_test.go).
+
+```sh
+go test -v ./adapters/recovery/engine -run TestAutonomousCatalogRecovery
+```
 
 ## Packages
 
@@ -27,7 +46,9 @@
 - `adapters/indexing/sqlite` — Pure-Go SQLite (`modernc.org/sqlite`) topological verified object store, monotonic NDJSON delta-sync log, keyset rotation verifier, checkpoint store, and full cryptographic catalog auditor (`ReverifyAll`).
 - `cmd/oap` — Reference `oap` CLI (`import nostrface`, `checkpoint create`, `anchor`, `recover`, `verify`, `version`, `blob`, `tree`, `decode-opreturn`, `bridge-kind2003`, `ingest`, `serve`, `sync`).
 
-## Autonomous Recovery Workflow
+## Local recovery walkthrough
+
+The CLI uses a JSON ledger for regtest and local bundles. Run in a fresh workspace. Replace `<txid>` with the genesis transaction ID printed by the anchor command.
 
 ```bash
 go test -count=1 ./...
