@@ -2,13 +2,19 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"time"
 
 	"openarchiveprotocol.org/oap/adapters/bridges/nostrface"
+	"openarchiveprotocol.org/oap/adapters/discovery/httpsync"
+	"openarchiveprotocol.org/oap/adapters/indexing/sqlite"
 	"openarchiveprotocol.org/oap/adapters/recovery/bitcoin"
 	"openarchiveprotocol.org/oap/core/crypto"
 	"openarchiveprotocol.org/oap/core/filetree"
@@ -131,6 +137,81 @@ func main() {
 			"missing_file_hashes": res.MissingFileHashes,
 		})
 
+	case "ingest":
+		fs := flag.NewFlagSet("ingest", flag.ExitOnError)
+		dbPath := fs.String("db", "oap.sqlite", "SQLite database path")
+		_ = fs.Parse(os.Args[2:])
+		if fs.NArg() < 1 {
+			fatalf("usage: oap ingest --db <oap.sqlite> <record.json>")
+		}
+		raw, err := os.ReadFile(fs.Arg(0))
+		if err != nil {
+			fatalf("read record: %v", err)
+		}
+		ctx := context.Background()
+		store, err := sqlite.Open(ctx, *dbPath)
+		if err != nil {
+			fatalf("open sqlite: %v", err)
+		}
+		defer store.Close()
+		objID, cur, err := store.IngestVerifiedRecord(ctx, raw)
+		if err != nil {
+			fatalf("ingest failed: %v", err)
+		}
+		fmt.Printf("ingested %s at cursor %d\n", objID, cur)
+
+	case "serve":
+		fs := flag.NewFlagSet("serve", flag.ExitOnError)
+		dbPath := fs.String("db", "oap.sqlite", "SQLite database path")
+		listenAddr := fs.String("listen", "127.0.0.1:8420", "HTTP listen address")
+		ns := fs.String("namespace", "oap-ns:local", "Catalog namespace URI")
+		nodeID := fs.String("node-id", "", "Optional node oap-pub identifier")
+		_ = fs.Parse(os.Args[2:])
+
+		ctx := context.Background()
+		store, err := sqlite.Open(ctx, *dbPath)
+		if err != nil {
+			fatalf("open sqlite: %v", err)
+		}
+		defer store.Close()
+
+		handler := httpsync.NewServer(httpsync.ServerConfig{
+			NodeID:           *nodeID,
+			CatalogNamespace: *ns,
+			Profiles:         []string{"oap.core@0.5", "oap.http-sync@0.5"},
+		}, store)
+		srv := &http.Server{
+			Addr:              *listenAddr,
+			Handler:           handler,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		fmt.Fprintf(os.Stderr, "oap http-sync listening on %s (%s)\n", *listenAddr, httpsync.WellKnownPrefix)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			fatalf("serve: %v", err)
+		}
+
+	case "sync":
+		fs := flag.NewFlagSet("sync", flag.ExitOnError)
+		dbPath := fs.String("db", "oap.sqlite", "Local follower SQLite database path")
+		peerURL := fs.String("peer", "", "Remote peer origin (hosting /.well-known/open-archive/v0.5/)")
+		_ = fs.Parse(os.Args[2:])
+		if *peerURL == "" {
+			fatalf("usage: oap sync --db <oap.sqlite> --peer <origin>")
+		}
+		ctx := context.Background()
+		store, err := sqlite.Open(ctx, *dbPath)
+		if err != nil {
+			fatalf("open sqlite: %v", err)
+		}
+		defer store.Close()
+
+		client := &httpsync.Client{BatchLimit: 500}
+		count, cur, err := client.SyncAll(ctx, *peerURL, store)
+		if err != nil {
+			fatalf("sync failed: %v", err)
+		}
+		fmt.Printf("synced %d verified records (latest peer cursor: %d)\n", count, cur)
+
 	default:
 		usage()
 		os.Exit(1)
@@ -138,7 +219,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: oap <version | blob | tree | decode-opreturn | bridge-kind2003> [args...]")
+	fmt.Fprintln(os.Stderr, "Usage: oap <version | blob | tree | decode-opreturn | bridge-kind2003 | ingest | serve | sync> [args...]")
 }
 
 func fatalf(format string, args ...any) {
