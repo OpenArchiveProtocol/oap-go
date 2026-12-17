@@ -197,24 +197,22 @@ func TestTwoNodeEndToEndHTTPSyncCBORObjectsAndCheckpoints(t *testing.T) {
 		t.Fatalf("unexpected nodeDoc: %+v", nodeDoc)
 	}
 
-	// 4. Node B syncs from Node A with small page size (BatchLimit=2) to exercise cursor pagination!
+	// 4. Node B syncs from Node A with small page size (BatchLimit=2) to exercise cursor pagination
 	syncClient := &Client{HTTPClient: hc, BatchLimit: 2}
 	synced, finalCur, err := syncClient.SyncAll(ctx, peerOrigin, storeB)
 	if err != nil {
 		t.Fatalf("SyncAll failed: %v", err)
 	}
-	// 5 core records + 1 checkpoint header object = 6 records
 	if synced != 6 || finalCur != 6 {
 		t.Fatalf("expected 6 synced records at cursor 6, got synced=%d cursor=%d", synced, finalCur)
 	}
 
-	// Re-running SyncAll immediately should transfer 0 new records
 	syncedAgain, _, err := syncClient.SyncAll(ctx, peerOrigin, storeB)
 	if err != nil || syncedAgain != 0 {
 		t.Fatalf("expected 0 delta records on caught-up re-sync, got %d (err=%v)", syncedAgain, err)
 	}
 
-	// 5. Verify CBOR content negotiation on /.well-known/open-archive/v0.5/objects/<manifest_id>
+	// 5. Verify CBOR content negotiation
 	fetchedJCS, err := syncClient.FetchObjectAsJCS(ctx, peerOrigin, manID)
 	if err != nil {
 		t.Fatalf("FetchObjectAsJCS via CBOR failed: %v", err)
@@ -240,4 +238,62 @@ func TestTwoNodeEndToEndHTTPSyncCBORObjectsAndCheckpoints(t *testing.T) {
 		t.Fatalf("GET /checkpoints/0.oap.cbor failed: %v", err)
 	}
 	_ = bundleResp.Body.Close()
+
+	// 7. Verify v0.6 capability discovery and Zstd-compressed checkpoint bundle transfer
+	caps06, err := syncClient.DiscoverNode(ctx, peerOrigin)
+	if err != nil {
+		t.Fatalf("DiscoverNode(v0.6) failed: %v", err)
+	}
+	if caps06.SpecVersion != "0.6" || caps06.NegotiatedPrefix != WellKnownPrefixV06 {
+		t.Fatalf("expected v0.6 negotiation, got %+v", caps06)
+	}
+	zstdClient := &Client{HTTPClient: hc, RequestZstd: true}
+	b3Sum, _ := crypto.Hash(crypto.HashBLAKE3, chkBundle)
+	fetchedZstdBundle, err := zstdClient.FetchCheckpointBundle(
+		ctx,
+		peerOrigin,
+		WellKnownPrefixV06+"checkpoints/0.oap.cbor",
+		hex.EncodeToString(b3Sum[:]),
+		"",
+	)
+	if err != nil {
+		t.Fatalf("FetchCheckpointBundle with Accept-Encoding: zstd failed: %v", err)
+	}
+	if !bytes.Equal(fetchedZstdBundle, chkBundle) {
+		t.Fatal("Zstd-transferred checkpoint bundle did not restore exact uncompressed CBOR bytes")
+	}
+}
+
+func TestVersionNegotiationFallback404AndRefuseDowngradeOn500(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlite.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	legacySrv := NewServer(ServerConfig{
+		CatalogNamespace: "oap-ns:legacy.node",
+		DisableV06:       true,
+	}, store)
+	legacyClient := &Client{HTTPClient: &http.Client{Transport: inMemoryTransport{handler: legacySrv}}}
+	caps, err := legacyClient.DiscoverNode(ctx, "http://legacy.local")
+	if err != nil {
+		t.Fatalf("expected 404 fallback to v0.5, got %v", err)
+	}
+	if caps.SpecVersion != "0.5" || caps.NegotiatedPrefix != WellKnownPrefixV05 {
+		t.Fatalf("unexpected fallback caps: %+v", caps)
+	}
+
+	err500Mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == WellKnownPrefixV06+"node" {
+			http.Error(w, "upstream gateway failure", http.StatusInternalServerError)
+			return
+		}
+		legacySrv.ServeHTTP(w, r)
+	})
+	strictClient := &Client{HTTPClient: &http.Client{Transport: inMemoryTransport{handler: err500Mux}}}
+	if _, err := strictClient.DiscoverNode(ctx, "http://broken-v06.local"); err == nil {
+		t.Fatal("expected downgrade refusal on HTTP 500 from v0.6/node")
+	}
 }

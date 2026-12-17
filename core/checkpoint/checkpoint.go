@@ -1,6 +1,9 @@
-// Package checkpoint implements OAP v0.5 Portable Catalog Checkpoints
-// (dual-hash BLAKE3 + SHA3-256 Super-Roots, Deterministic CBOR delta/full
-// snapshots, and Bitcoin OP_RETURN recursive Commitment Digest generation).
+// Package checkpoint implements OAP v0.5 and v0.6 Portable Catalog Checkpoints
+// (dual-hash BLAKE3 + SHA3-256 Super-Roots, SHA-256 selector parity,
+// self-contained uncompressed checkpoint.oap.cbor containers with contiguous
+// authority keysets and intervening Mode 0x03/0x04 transition proofs,
+// single-file oap-checkpoint hybrid torrent BTIH locators, and Bitcoin
+// OP_RETURN recursive Commitment Digest generation).
 package checkpoint
 
 import (
@@ -10,6 +13,7 @@ import (
 	"fmt"
 	"sort"
 
+	"openarchiveprotocol.org/oap/adapters/distribution/btcanonical"
 	"openarchiveprotocol.org/oap/adapters/recovery/bitcoin"
 	"openarchiveprotocol.org/oap/core/cbor"
 	"openarchiveprotocol.org/oap/core/crypto"
@@ -28,6 +32,8 @@ var (
 	ErrInvalidCheckpoint = errors.New("oap/checkpoint: invalid catalog checkpoint")
 	ErrCheckpointID      = errors.New("oap/checkpoint: checkpoint_id mismatch")
 	ErrBundleHash        = errors.New("oap/checkpoint: CBOR bundle hash does not match header")
+	ErrBundleKeysets     = errors.New("oap/checkpoint: outer bundle keysets are non-contiguous, duplicated, or unauthorized")
+	ErrBundleTransitions = errors.New("oap/checkpoint: intervening Mode 0x03/0x04 transition proof invalid")
 )
 
 // CatalogObject represents an active verified record included in catalog state.
@@ -59,11 +65,34 @@ type Header struct {
 	Signatures             []keyset.Signature `json:"signatures,omitempty"`
 }
 
-// ComputeSuperRoots computes both the BLAKE3 and SHA3-256 Merkle Super-Roots
-// over activeObjects sorted lexicographically by ObjectID.
-func ComputeSuperRoots(activeObjects []CatalogObject) (blake3Root [32]byte, sha3Root [32]byte, err error) {
+// InterveningTransition proves an intervening 56-byte Mode 0x03 ("batch") or
+// Mode 0x04 ("key_lifecycle") baton spend inside the next checkpoint.oap.cbor.
+type InterveningTransition struct {
+	Mode     string            `json:"mode"`               // "batch" | "key_lifecycle"
+	Sequence uint32            `json:"sequence"`           // Strictly ascending baton sequence
+	TxID     string            `json:"txid"`               // 64-char Bitcoin txid of this transition
+	Records  []json.RawMessage `json:"records,omitempty"`  // Present when Mode == "batch"
+	Keyset   json.RawMessage   `json:"keyset,omitempty"`   // Present when Mode == "key_lifecycle"
+}
+
+// BundleV06 models the self-contained uncompressed v0.6 checkpoint.oap.cbor
+// Deterministic CBOR file: {"header": ..., "keysets": [...], "records": [...], "transitions"?: [...]}.
+type BundleV06 struct {
+	Header      Header                  `json:"header"`
+	Keysets     []json.RawMessage       `json:"keysets"`
+	Records     []json.RawMessage       `json:"records"`
+	Transitions []InterveningTransition `json:"transitions,omitempty"`
+}
+
+// ComputeSuperRootForAlg computes the catalog Merkle Super-Root under alg
+// (blake3, sha256, or sha3-256) over activeObjects sorted lexicographically by ObjectID.
+func ComputeSuperRootForAlg(alg crypto.HashAlg, activeObjects []CatalogObject) ([32]byte, error) {
+	var zero [32]byte
 	if len(activeObjects) == 0 {
-		return blake3Root, sha3Root, ErrInvalidCheckpoint
+		return zero, ErrInvalidCheckpoint
+	}
+	if _, err := crypto.NewHasher(alg); err != nil {
+		return zero, err
 	}
 	sorted := make([]CatalogObject, len(activeObjects))
 	copy(sorted, activeObjects)
@@ -71,33 +100,37 @@ func ComputeSuperRoots(activeObjects []CatalogObject) (blake3Root [32]byte, sha3
 		return sorted[i].ObjectID < sorted[j].ObjectID
 	})
 
-	b3Leaves := make([][32]byte, len(sorted))
-	s3Leaves := make([][32]byte, len(sorted))
+	leaves := make([][32]byte, len(sorted))
 	for i, obj := range sorted {
 		if i > 0 && sorted[i].ObjectID == sorted[i-1].ObjectID {
-			return blake3Root, sha3Root, fmt.Errorf("%w: duplicate object_id %s", ErrInvalidCheckpoint, obj.ObjectID)
+			return zero, fmt.Errorf("%w: duplicate object_id %s", ErrInvalidCheckpoint, obj.ObjectID)
 		}
-		b3Obj, _ := crypto.Hash(crypto.HashBLAKE3, obj.JCSBytes)
-		s3Obj, _ := crypto.Hash(crypto.HashSHA3_256, obj.JCSBytes)
-
-		b3Pre := make([]byte, 0, len(chkLeafDomainPrefix)+len(obj.ObjectID)+1+32)
-		b3Pre = append(b3Pre, chkLeafDomainPrefix...)
-		b3Pre = append(b3Pre, obj.ObjectID...)
-		b3Pre = append(b3Pre, 0x00)
-		b3Pre = append(b3Pre, b3Obj[:]...)
-		b3Leaves[i], _ = crypto.Hash(crypto.HashBLAKE3, b3Pre)
-
-		s3Pre := make([]byte, 0, len(chkLeafDomainPrefix)+len(obj.ObjectID)+1+32)
-		s3Pre = append(s3Pre, chkLeafDomainPrefix...)
-		s3Pre = append(s3Pre, obj.ObjectID...)
-		s3Pre = append(s3Pre, 0x00)
-		s3Pre = append(s3Pre, s3Obj[:]...)
-		s3Leaves[i], _ = crypto.Hash(crypto.HashSHA3_256, s3Pre)
+		objSum, err := crypto.Hash(alg, obj.JCSBytes)
+		if err != nil {
+			return zero, err
+		}
+		pre := make([]byte, 0, len(chkLeafDomainPrefix)+len(obj.ObjectID)+1+32)
+		pre = append(pre, chkLeafDomainPrefix...)
+		pre = append(pre, obj.ObjectID...)
+		pre = append(pre, 0x00)
+		pre = append(pre, objSum[:]...)
+		leaves[i], err = crypto.Hash(alg, pre)
+		if err != nil {
+			return zero, err
+		}
 	}
+	return reduceMerkle(alg, leaves), nil
+}
 
-	blake3Root = reduceMerkle(crypto.HashBLAKE3, b3Leaves)
-	sha3Root = reduceMerkle(crypto.HashSHA3_256, s3Leaves)
-	return blake3Root, sha3Root, nil
+// ComputeSuperRoots computes both the BLAKE3 and SHA3-256 Merkle Super-Roots
+// over activeObjects sorted lexicographically by ObjectID.
+func ComputeSuperRoots(activeObjects []CatalogObject) (blake3Root [32]byte, sha3Root [32]byte, err error) {
+	blake3Root, err = ComputeSuperRootForAlg(crypto.HashBLAKE3, activeObjects)
+	if err != nil {
+		return blake3Root, sha3Root, err
+	}
+	sha3Root, err = ComputeSuperRootForAlg(crypto.HashSHA3_256, activeObjects)
+	return blake3Root, sha3Root, err
 }
 
 func reduceMerkle(alg crypto.HashAlg, leaves [][32]byte) [32]byte {
@@ -121,6 +154,41 @@ func reduceMerkle(alg crypto.HashAlg, leaves [][32]byte) [32]byte {
 	return cur[0]
 }
 
+// EncodeInnerPayloadCBOR encodes {"mode": mode, "oap_version": "0.5", "records": records, "sequence": seq}
+// into RFC 8949 Core Deterministic CBOR (used for full, incremental, and batch payload digests).
+func EncodeInnerPayloadCBOR(mode string, seq uint32, recordsJCS [][]byte) ([]byte, error) {
+	rawRecords := make([]json.RawMessage, len(recordsJCS))
+	for i, r := range recordsJCS {
+		canon, err := jcs.Canonicalize(r)
+		if err != nil {
+			return nil, err
+		}
+		rawRecords[i] = json.RawMessage(canon)
+	}
+	innerJSON, err := json.Marshal(map[string]any{
+		"oap_version": "0.5",
+		"mode":        mode,
+		"sequence":    seq,
+		"records":     rawRecords,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cbor.FromJSON(innerJSON)
+}
+
+// ComputeModePayloadDigest computes B_N under hash selector alg for mode
+// ("full", "incremental", or "batch").
+func ComputeModePayloadDigest(alg crypto.HashAlg, mode string, seq uint32, recordsJCS [][]byte) ([32]byte, []byte, error) {
+	var zero [32]byte
+	innerCBOR, err := EncodeInnerPayloadCBOR(mode, seq, recordsJCS)
+	if err != nil {
+		return zero, nil, err
+	}
+	sum, err := crypto.Hash(alg, innerCBOR)
+	return sum, innerCBOR, err
+}
+
 // ComputeCheckpointID derives "oap-chk:blake3:<hex>" omitting checkpoint_id and signatures.
 func ComputeCheckpointID(rawHeaderJSON []byte) (string, error) {
 	canon, err := jcs.StripFieldsAndCanonicalize(rawHeaderJSON, "checkpoint_id", "signatures")
@@ -137,23 +205,26 @@ func ComputeCheckpointID(rawHeaderJSON []byte) (string, error) {
 
 // BuildInput supplies the state and chaining parameters for creating a checkpoint.
 type BuildInput struct {
-	AuthorityID            string
-	KeysetSequence         uint64
-	CatalogNamespace       string
-	Mode                   string // "full" | "incremental"
-	Sequence               uint32
-	PrevCheckpointID       *string
-	PrevCommitmentDigest   [32]byte // 32 zero bytes on sequence == 0
-	PrevChainTxIDHex       string   // "" on sequence == 0
-	AllActiveObjects       []CatalogObject
-	BundleRecordsJCS       [][]byte // Full snapshot records ("full") or delta records ("incremental")
-	CreatedAt              int64
+	AuthorityID          string
+	KeysetSequence       uint64
+	AuthorityKeysetsJCS  [][]byte                // Contiguous signed authority keysets ending at KeysetSequence
+	CatalogNamespace     string
+	Mode                 string                  // "full" | "incremental"
+	Sequence             uint32
+	PrevCheckpointID     *string
+	PrevCommitmentDigest [32]byte                // 32 zero bytes on sequence == 0
+	PrevChainTxIDHex     string                  // "" on sequence == 0
+	AllActiveObjects     []CatalogObject
+	BundleRecordsJCS     [][]byte                // Topologically ordered records
+	Transitions          []InterveningTransition // Optional intervening Mode 0x03 / 0x04 steps
+	HashSelector         crypto.HashAlg          // Defaults to blake3
+	CreatedAt            int64
 }
 
-// BuildAndSign creates a Deterministic CBOR bundle of BundleRecordsJCS, computes
+// BuildAndSign creates the inner Deterministic CBOR records payload, computes
 // dual BLAKE3 + SHA3-256 Super-Roots, computes the recursive 32-byte Commitment
-// Digest D_N, and signs the Checkpoint Header.
-func BuildAndSign(in BuildInput, signers ...manifest.Signer) (hdr *Header, hdrJCS []byte, bundleCBOR []byte, err error) {
+// Digest D_N, and signs the Checkpoint Header (v0.5 compatible).
+func BuildAndSign(in BuildInput, signers ...manifest.Signer) (hdr *Header, hdrJCS []byte, innerCBOR []byte, err error) {
 	if in.Mode != "full" && in.Mode != "incremental" {
 		return nil, nil, nil, ErrInvalidCheckpoint
 	}
@@ -162,25 +233,27 @@ func BuildAndSign(in BuildInput, signers ...manifest.Signer) (hdr *Header, hdrJC
 		return nil, nil, nil, err
 	}
 
-	// Encode bundle as {"oap_version":"0.5","records":[...]} into Deterministic CBOR
-	rawRecords := make([]json.RawMessage, len(in.BundleRecordsJCS))
-	for i, r := range in.BundleRecordsJCS {
-		rawRecords[i] = json.RawMessage(r)
-	}
-	bundleJSON, err := json.Marshal(map[string]any{
-		"oap_version": "0.5",
-		"mode":        in.Mode,
-		"sequence":    in.Sequence,
-		"records":     rawRecords,
-	})
+	b3BundleSum, innerCBOR, err := ComputeModePayloadDigest(crypto.HashBLAKE3, in.Mode, in.Sequence, in.BundleRecordsJCS)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	bundleCBOR, err = cbor.FromJSON(bundleJSON)
-	if err != nil {
-		return nil, nil, nil, err
+
+	selector := in.HashSelector
+	if selector == "" {
+		selector = crypto.HashBLAKE3
 	}
-	bundleSum, _ := crypto.Hash(crypto.HashBLAKE3, bundleCBOR)
+	stateRootForCommit := b3Super
+	payloadForCommit := b3BundleSum
+	if selector != crypto.HashBLAKE3 {
+		stateRootForCommit, err = ComputeSuperRootForAlg(selector, in.AllActiveObjects)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		payloadForCommit, err = crypto.Hash(selector, innerCBOR)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
 
 	nsTag := bitcoin.NamespaceTag(in.CatalogNamespace)
 	var prevTxBytes [32]byte
@@ -195,13 +268,13 @@ func BuildAndSign(in BuildInput, signers ...manifest.Signer) (hdr *Header, hdrJC
 	}
 
 	commitDigest, err := bitcoin.ComputeCommitmentDigest(
-		crypto.HashBLAKE3,
+		selector,
 		nsTag,
 		in.Sequence,
 		in.PrevCommitmentDigest,
 		prevTxBytes,
-		b3Super,
-		bundleSum,
+		stateRootForCommit,
+		payloadForCommit,
 	)
 	if err != nil {
 		return nil, nil, nil, err
@@ -227,7 +300,7 @@ func BuildAndSign(in BuildInput, signers ...manifest.Signer) (hdr *Header, hdrJC
 		ItemCount:              itemCount,
 		CatalogSuperRootBLAKE3: hex.EncodeToString(b3Super[:]),
 		CatalogSuperRootSHA3:   hex.EncodeToString(s3Super[:]),
-		DeltaBundleBLAKE3:      hex.EncodeToString(bundleSum[:]),
+		DeltaBundleBLAKE3:      hex.EncodeToString(b3BundleSum[:]),
 		CreatedAt:              in.CreatedAt,
 	}
 
@@ -270,12 +343,216 @@ func BuildAndSign(in BuildInput, signers ...manifest.Signer) (hdr *Header, hdrJC
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return &h, hdrJCS, bundleCBOR, nil
+	return &h, hdrJCS, innerCBOR, nil
+}
+
+// BuiltBundleV06 holds the complete self-contained v0.6 checkpoint.oap.cbor
+// bytes and its single-file oap-checkpoint BitTorrent hybrid pack result.
+type BuiltBundleV06 struct {
+	Header    *Header
+	HeaderJCS []byte
+	InnerCBOR []byte
+	OuterCBOR []byte // Uncompressed checkpoint.oap.cbor bytes
+	Pack      *btcanonical.PackResult
+}
+
+// BuildBundleV06 builds and signs the Checkpoint Header, packages the outer
+// uncompressed Deterministic CBOR file checkpoint.oap.cbor
+// ({"header", "keysets", "records", "transitions"?: [...]}), and packs it as a
+// single-file "oap-checkpoint" hybrid torrent yielding its 20-byte BTIH locator.
+func BuildBundleV06(in BuildInput, signers ...manifest.Signer) (*BuiltBundleV06, error) {
+	if len(in.AuthorityKeysetsJCS) == 0 {
+		return nil, fmt.Errorf("%w: at least one authority keyset is required", ErrBundleKeysets)
+	}
+	hdr, hdrJCS, innerCBOR, err := BuildAndSign(in, signers...)
+	if err != nil {
+		return nil, err
+	}
+
+	ksRaw := make([]json.RawMessage, len(in.AuthorityKeysetsJCS))
+	for i, k := range in.AuthorityKeysetsJCS {
+		canon, err := jcs.Canonicalize(k)
+		if err != nil {
+			return nil, err
+		}
+		ksRaw[i] = json.RawMessage(canon)
+	}
+	recRaw := make([]json.RawMessage, len(in.BundleRecordsJCS))
+	for i, r := range in.BundleRecordsJCS {
+		canon, err := jcs.Canonicalize(r)
+		if err != nil {
+			return nil, err
+		}
+		recRaw[i] = json.RawMessage(canon)
+	}
+
+	outerMap := map[string]any{
+		"header":  json.RawMessage(hdrJCS),
+		"keysets": ksRaw,
+		"records": recRaw,
+	}
+	if len(in.Transitions) > 0 {
+		outerMap["transitions"] = in.Transitions
+	}
+	outerJSON, err := json.Marshal(outerMap)
+	if err != nil {
+		return nil, err
+	}
+	outerCBOR, err := cbor.FromJSON(outerJSON)
+	if err != nil {
+		return nil, err
+	}
+
+	// Self-verify contiguous keysets before returning.
+	if _, _, err := DecodeAndVerifyBundleV06(outerCBOR, in.AuthorityID, nil); err != nil {
+		return nil, err
+	}
+
+	pack, err := btcanonical.PackCheckpointCBOR(outerCBOR)
+	if err != nil {
+		return nil, err
+	}
+	return &BuiltBundleV06{
+		Header:    hdr,
+		HeaderJCS: hdrJCS,
+		InnerCBOR: innerCBOR,
+		OuterCBOR: outerCBOR,
+		Pack:      pack,
+	}, nil
+}
+
+// DecodeAndVerifyBundleV06 decodes an uncompressed v0.6 checkpoint.oap.cbor
+// file, enforces strictly contiguous non-empty authority keysets with zero
+// extraneous entries, advances priorAuthorityKeysets (which may be nil when the
+// bundle starts at sequence 0), verifies header.delta_bundle_blake3 over the
+// preserved records order, and verifies header.signatures.
+func DecodeAndVerifyBundleV06(
+	rawOuterCBOR []byte,
+	expectedAuthorityID string,
+	priorAuthorityKeysets map[uint64][]byte,
+) (*BundleV06, map[uint64][]byte, error) {
+	canonOuterJCS, err := cbor.ToCanonicalJCS(rawOuterCBOR)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Reject unknown top-level fields in checkpoint.oap.cbor.
+	var topKeys map[string]json.RawMessage
+	if err := json.Unmarshal(canonOuterJCS, &topKeys); err != nil {
+		return nil, nil, err
+	}
+	for k := range topKeys {
+		switch k {
+		case "header", "keysets", "records", "transitions":
+		default:
+			return nil, nil, fmt.Errorf("%w: unexpected top-level key %q in checkpoint.oap.cbor", ErrInvalidCheckpoint, k)
+		}
+	}
+
+	var b BundleV06
+	if err := json.Unmarshal(canonOuterJCS, &b); err != nil {
+		return nil, nil, err
+	}
+	if len(b.Keysets) == 0 {
+		return nil, nil, fmt.Errorf("%w: empty keysets array", ErrBundleKeysets)
+	}
+	if expectedAuthorityID != "" && b.Header.AuthorityID != expectedAuthorityID {
+		return nil, nil, fmt.Errorf("%w: authority %s != expected %s", ErrInvalidCheckpoint, b.Header.AuthorityID, expectedAuthorityID)
+	}
+
+	knownKS := make(map[uint64][]byte, len(priorAuthorityKeysets)+len(b.Keysets))
+	for seq, raw := range priorAuthorityKeysets {
+		knownKS[seq] = raw
+	}
+
+	var expectedStartSeq uint64
+	for i, ksMsg := range b.Keysets {
+		canonKS, err := jcs.Canonicalize(ksMsg)
+		if err != nil {
+			return nil, nil, err
+		}
+		var desc keyset.Descriptor
+		if err := json.Unmarshal(canonKS, &desc); err != nil {
+			return nil, nil, err
+		}
+		if desc.PublisherID != b.Header.AuthorityID {
+			return nil, nil, fmt.Errorf("%w: unrelated keyset publisher %s != %s", ErrBundleKeysets, desc.PublisherID, b.Header.AuthorityID)
+		}
+		if i == 0 {
+			expectedStartSeq = desc.Sequence
+			if b.Header.Mode == "full" && len(knownKS) == 0 && expectedStartSeq != 0 {
+				return nil, nil, fmt.Errorf("%w: full snapshot without trusted key history must start at keyset seq 0", ErrBundleKeysets)
+			}
+		} else if desc.Sequence != expectedStartSeq+uint64(i) {
+			return nil, nil, fmt.Errorf("%w: non-contiguous keyset sequence %d", ErrBundleKeysets, desc.Sequence)
+		}
+
+		if desc.Sequence == 0 {
+			if _, err := keyset.VerifyGenesis(canonKS); err != nil {
+				return nil, nil, fmt.Errorf("%w: %v", ErrBundleKeysets, err)
+			}
+		} else {
+			prevRaw, ok := knownKS[desc.Sequence-1]
+			if !ok {
+				return nil, nil, fmt.Errorf("%w: missing predecessor keyset seq %d", ErrBundleKeysets, desc.Sequence-1)
+			}
+			if _, err := keyset.VerifyRotation(prevRaw, canonKS); err != nil {
+				return nil, nil, fmt.Errorf("%w: %v", ErrBundleKeysets, err)
+			}
+		}
+		knownKS[desc.Sequence] = canonKS
+	}
+
+	lastSeq := expectedStartSeq + uint64(len(b.Keysets)-1)
+	if lastSeq != b.Header.KeysetSequence {
+		return nil, nil, fmt.Errorf("%w: keysets end at seq %d, header requires seq %d", ErrBundleKeysets, lastSeq, b.Header.KeysetSequence)
+	}
+
+	// Verify transitions ordering if present.
+	for i, tr := range b.Transitions {
+		if i > 0 && tr.Sequence <= b.Transitions[i-1].Sequence {
+			return nil, nil, fmt.Errorf("%w: non-ascending transition sequence %d", ErrBundleTransitions, tr.Sequence)
+		}
+		if tr.Sequence >= b.Header.Sequence {
+			return nil, nil, fmt.Errorf("%w: transition seq %d >= header seq %d", ErrBundleTransitions, tr.Sequence, b.Header.Sequence)
+		}
+		switch tr.Mode {
+		case "batch":
+			if len(tr.Records) == 0 {
+				return nil, nil, fmt.Errorf("%w: empty records in batch transition seq %d", ErrBundleTransitions, tr.Sequence)
+			}
+		case "key_lifecycle":
+			if len(tr.Keyset) == 0 {
+				return nil, nil, fmt.Errorf("%w: empty keyset in key_lifecycle transition seq %d", ErrBundleTransitions, tr.Sequence)
+			}
+		default:
+			return nil, nil, fmt.Errorf("%w: unknown transition mode %q", ErrBundleTransitions, tr.Mode)
+		}
+	}
+
+	recBytes := make([][]byte, len(b.Records))
+	for i, r := range b.Records {
+		recBytes[i] = []byte(r)
+	}
+	innerCBOR, err := EncodeInnerPayloadCBOR(b.Header.Mode, b.Header.Sequence, recBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	authKSRaw := knownKS[b.Header.KeysetSequence]
+	var authKSDesc keyset.Descriptor
+	if err := json.Unmarshal(authKSRaw, &authKSDesc); err != nil {
+		return nil, nil, err
+	}
+	hdrJCS := []byte(topKeys["header"])
+	if _, err := Verify(hdrJCS, innerCBOR, &authKSDesc); err != nil {
+		return nil, nil, err
+	}
+	return &b, knownKS, nil
 }
 
 // Verify checks a signed Checkpoint Header against authorityKS and optionally
-// verifies bundleCBOR against DeltaBundleBLAKE3.
-func Verify(rawHeaderJCS []byte, bundleCBOR []byte, authorityKS *keyset.Descriptor) (*Header, error) {
+// verifies innerCBOR against DeltaBundleBLAKE3.
+func Verify(rawHeaderJCS []byte, innerCBOR []byte, authorityKS *keyset.Descriptor) (*Header, error) {
 	if _, err := jcs.Canonicalize(rawHeaderJCS); err != nil {
 		return nil, err
 	}
@@ -301,8 +578,8 @@ func Verify(rawHeaderJCS []byte, bundleCBOR []byte, authorityKS *keyset.Descript
 			return nil, err
 		}
 	}
-	if bundleCBOR != nil {
-		sum, _ := crypto.Hash(crypto.HashBLAKE3, bundleCBOR)
+	if innerCBOR != nil {
+		sum, _ := crypto.Hash(crypto.HashBLAKE3, innerCBOR)
 		if hex.EncodeToString(sum[:]) != h.DeltaBundleBLAKE3 {
 			return nil, ErrBundleHash
 		}
@@ -328,6 +605,7 @@ func (h *Header) ToBitcoinOpReturn(domain bitcoin.CatalogDomain, slugHint string
 		return nil, err
 	}
 	return bitcoin.EncodeOpReturn(bitcoin.Anchor{
+		Version:          bitcoin.ProtocolVer05,
 		Mode:             mode,
 		Domain:           domain,
 		NamespaceTag:     ns,
@@ -338,5 +616,45 @@ func (h *Header) ToBitcoinOpReturn(domain bitcoin.CatalogDomain, slugHint string
 		BatonReset:       batonReset,
 		CommitmentDigest: digest,
 		SlugHint:         slugHint,
+	})
+}
+
+// ToBitcoinOpReturnV06 converts a BuiltBundleV06 into its exact 80-byte
+// "OAP\x06" Bitcoin OP_RETURN payload carrying "BTIH" + 20-byte torrent locator.
+func (b *BuiltBundleV06) ToBitcoinOpReturnV06(domain bitcoin.CatalogDomain, hashAlg crypto.HashAlg, pqSigned bool, batonReset bool) ([]byte, error) {
+	mode := bitcoin.ModeFullCheckpoint
+	if b.Header.Mode == "incremental" {
+		mode = bitcoin.ModeIncrementalCheckpoint
+	}
+	if hashAlg == "" {
+		hashAlg = crypto.HashBLAKE3
+	}
+	nsBytes, err := hex.DecodeString(b.Header.NamespaceTagHex)
+	if err != nil || len(nsBytes) != 8 {
+		return nil, ErrInvalidCheckpoint
+	}
+	var ns [8]byte
+	copy(ns[:], nsBytes)
+	digest, err := crypto.ParseLowerHex32(b.Header.CommitmentDigestBLAKE3)
+	if err != nil {
+		return nil, err
+	}
+	btih20, err := bitcoin.ParseBTIH20(b.Pack.InfoHashV1)
+	if err != nil {
+		return nil, err
+	}
+	return bitcoin.EncodeOpReturnV06(bitcoin.Anchor{
+		Version:          bitcoin.ProtocolVer06,
+		Mode:             mode,
+		Domain:           domain,
+		NamespaceTag:     ns,
+		Sequence:         b.Header.Sequence,
+		ItemCount:        b.Header.ItemCount,
+		HashAlg:          hashAlg,
+		PQSigned:         pqSigned,
+		BatonReset:       batonReset,
+		CommitmentDigest: digest,
+		HasBTIHLocator:   true,
+		BTIHLocator:      btih20,
 	})
 }

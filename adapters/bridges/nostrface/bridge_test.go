@@ -80,3 +80,85 @@ func TestOpenFaceKind2003ZeroDownloadBridge(t *testing.T) {
 		t.Fatalf("expected btmh_pieces_root preserved from 5-element OpenFace file tag")
 	}
 }
+
+func TestNativeNostrFaceITagsAndCompactedGuard(t *testing.T) {
+	pub, priv, err := crypto.GenerateKeyPair(crypto.SigSecp256k1Schnorr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		v1       = "74315edc8eadb7c1473b4d10134190175f932a36"
+		v2       = "d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815"
+		goldenID = "oap:tree:sha256:af27def061b9446adbaf37af63fd72649c1fa5d07f0281c66899efd315445f6b"
+	)
+
+	signEv := func(ev *NostrEvent) *NostrEvent {
+		t.Helper()
+		cb, err := serializeNIP01Commitment(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(cb)
+		ev.ID = hex.EncodeToString(sum[:])
+		sig, err := crypto.Sign(crypto.SigSecp256k1Schnorr, priv, cb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev.Sig = hex.EncodeToString(sig)
+		return ev
+	}
+
+	// 1. Native NostrFace kind:2003 with ["i", "btmh:1220<hex>"] and compacted inline files + explicit ["i", "oap:..."]
+	compactedEv := signEv(&NostrEvent{
+		PubKey:    hex.EncodeToString(pub),
+		CreatedAt: 1797500000,
+		Kind:      KindTorrent,
+		Tags: [][]string{
+			{"title", "org/compacted-dataset"},
+			{"d", "org/compacted-dataset"},
+			{"x", v1},
+			{"i", "btmh:1220" + v2},
+			{"i", goldenID},
+			{"size", "16390"},
+			{"file", "a.txt", "5"},
+			{"sha256", "a.txt", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"},
+		},
+		Content: "Compacted dataset",
+	})
+	b1, err := BridgeKind2003(compactedEv, nil)
+	if err != nil {
+		t.Fatalf("BridgeKind2003 compacted failed: %v", err)
+	}
+	if b1.InfoHashV2 != v2 {
+		t.Fatalf("InfoHashV2 = %q, want %q", b1.InfoHashV2, v2)
+	}
+	if b1.OAPContentID != goldenID {
+		t.Fatalf("OAPContentID = %q, want %q", b1.OAPContentID, goldenID)
+	}
+	if b1.Tree != nil {
+		t.Fatalf("expected nil partial Tree when inline files are truncated")
+	}
+
+	// 2. Legacy truncated event without explicit ["i", "oap:..."] leaves OAPContentID unresolved
+	legacyTruncEv := signEv(&NostrEvent{
+		PubKey:    hex.EncodeToString(pub),
+		CreatedAt: 1797500000,
+		Kind:      KindTorrent,
+		Tags: [][]string{
+			{"title", "org/legacy-truncated"},
+			{"d", "org/legacy-truncated"},
+			{"x", v1},
+			{"i", "btmh:1220" + v2},
+			{"size", "16390"},
+			{"file", "a.txt", "5"},
+			{"sha256", "a.txt", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"},
+		},
+	})
+	b2, err := BridgeKind2003(legacyTruncEv, nil)
+	if err != nil {
+		t.Fatalf("BridgeKind2003 legacyTrunc failed: %v", err)
+	}
+	if b2.Tree != nil || b2.OAPContentID != "" {
+		t.Fatalf("expected unresolved OAPContentID on legacy truncated event, got %q", b2.OAPContentID)
+	}
+}

@@ -1,7 +1,7 @@
-// Package keyset implements OAP v0.5 Publisher Keyset Descriptor ID derivation,
-// policy verification (hybrid_required, pq_only, classical_witness,
-// classical_ephemeral), and deterministic classical_witness synthesis for
-// bridged ecosystems.
+// Package keyset implements OAP v0.5/v0.6 Publisher Keyset Descriptor ID
+// derivation, policy verification (hybrid_required, pq_only, classical_witness,
+// classical_ephemeral), routine and cold-recovery keyset rotation verification,
+// and deterministic classical_witness synthesis for bridged ecosystems.
 package keyset
 
 import (
@@ -14,13 +14,25 @@ import (
 	"openarchiveprotocol.org/oap/core/jcs"
 )
 
-const keysetIDDomainPrefix = "OAP-KEYSET-ID-v0.5\x00"
+const (
+	keysetIDDomainPrefix     = "OAP-KEYSET-ID-v0.5\x00"
+	keysetAnchorDomainPrefix = "OAP-KEYSET-v0.5\x00"
+)
 
 var (
-	ErrInvalidKeyset      = errors.New("oap/keyset: invalid keyset descriptor")
+	ErrInvalidKeyset       = errors.New("oap/keyset: invalid keyset descriptor")
 	ErrPublisherIDMismatch = errors.New("oap/keyset: genesis publisher_id does not match computed digest")
-	ErrPolicyUnsatisfied  = errors.New("oap/keyset: signatures do not satisfy declared keyset policy")
+	ErrPolicyUnsatisfied   = errors.New("oap/keyset: signatures do not satisfy declared keyset policy")
+	ErrPolicyDowngrade     = errors.New("oap/keyset: strict no-downgrade policy violation")
+	ErrInvalidRotation     = errors.New("oap/keyset: keyset rotation failed predecessor or recovery verification")
 )
+
+// KeySigner pairs a key_id and signature algorithm with a private key.
+type KeySigner struct {
+	KeyID   string
+	Alg     crypto.SigAlg
+	PrivKey []byte
+}
 
 // KeyEntry represents one public key inside a Publisher Keyset.
 type KeyEntry struct {
@@ -75,8 +87,109 @@ func ComputeGenesisPublisherID(rawKeysetJSON []byte) (string, error) {
 	return "oap-pub:blake3:" + hex.EncodeToString(sum[:]), nil
 }
 
-// VerifyGenesis validates a signed Genesis Keyset (sequence == 0) JSON payload:
-// strict JCS compliance, publisher_id derivation, and signature policy satisfaction.
+// ComputeKeysetAnchorDigest computes H("OAP-KEYSET-v0.5\x00" || JCS(rawKeysetJSON)),
+// used both for prev_keyset_digest chaining (with BLAKE3) and for Mode 0x04
+// Bitcoin key-lifecycle commitment payload B_N under hash selector H.
+func ComputeKeysetAnchorDigest(alg crypto.HashAlg, rawKeysetJSON []byte) ([32]byte, error) {
+	var zero [32]byte
+	canon, err := jcs.Canonicalize(rawKeysetJSON)
+	if err != nil {
+		return zero, err
+	}
+	preimage := make([]byte, len(keysetAnchorDomainPrefix)+len(canon))
+	copy(preimage, keysetAnchorDomainPrefix)
+	copy(preimage[len(keysetAnchorDomainPrefix):], canon)
+	return crypto.Hash(alg, preimage)
+}
+
+// ComputeKeysetDigest returns "blake3:<64-lowercase-hex>" for prev_keyset_digest.
+func ComputeKeysetDigest(rawKeysetJSON []byte) (string, error) {
+	sum, err := ComputeKeysetAnchorDigest(crypto.HashBLAKE3, rawKeysetJSON)
+	if err != nil {
+		return "", err
+	}
+	return "blake3:" + hex.EncodeToString(sum[:]), nil
+}
+
+// SignGenesis populates OAPVersion, Type, Sequence=0, PublisherID, and
+// Signatures on desc, returning canonical JCS bytes.
+func SignGenesis(desc *Descriptor, signers ...KeySigner) ([]byte, error) {
+	cp := *desc
+	cp.OAPVersion = "0.5"
+	cp.Type = "keyset"
+	cp.Sequence = 0
+	cp.PublisherID = ""
+	cp.Signatures = nil
+
+	unsigned, err := json.Marshal(cp)
+	if err != nil {
+		return nil, err
+	}
+	pubID, err := ComputeGenesisPublisherID(unsigned)
+	if err != nil {
+		return nil, err
+	}
+	cp.PublisherID = pubID
+	return signKeysetDescriptor(&cp, signers...)
+}
+
+// SignRotation signs a sequence N+1 keyset descriptor authorized by signers
+// (either active keys from prevKSJSON or the revealed cold recovery key).
+func SignRotation(prevKSJSON []byte, next *Descriptor, signers ...KeySigner) ([]byte, error) {
+	var prev Descriptor
+	if err := json.Unmarshal(prevKSJSON, &prev); err != nil {
+		return nil, err
+	}
+	prevDigest, err := ComputeKeysetDigest(prevKSJSON)
+	if err != nil {
+		return nil, err
+	}
+	cp := *next
+	cp.OAPVersion = "0.5"
+	cp.Type = "keyset"
+	cp.PublisherID = prev.PublisherID
+	cp.Sequence = prev.Sequence + 1
+	cp.PrevKeysetDigest = &prevDigest
+	cp.Signatures = nil
+	return signKeysetDescriptor(&cp, signers...)
+}
+
+func signKeysetDescriptor(cp *Descriptor, signers ...KeySigner) ([]byte, error) {
+	if len(signers) == 0 {
+		return nil, ErrPolicyUnsatisfied
+	}
+	withID, err := json.Marshal(cp)
+	if err != nil {
+		return nil, err
+	}
+	sigIn, err := jcs.SigningInput("keyset", withID)
+	if err != nil {
+		return nil, err
+	}
+	sigs := make([]Signature, 0, len(signers))
+	for _, s := range signers {
+		rawSig, err := crypto.Sign(s.Alg, s.PrivKey, sigIn)
+		if err != nil {
+			return nil, err
+		}
+		sigs = append(sigs, Signature{
+			KeyID: s.KeyID,
+			Alg:   s.Alg,
+			Sig:   hex.EncodeToString(rawSig),
+		})
+	}
+	cp.Signatures = sigs
+	finalRaw, err := json.Marshal(cp)
+	if err != nil {
+		return nil, err
+	}
+	return jcs.Canonicalize(finalRaw)
+}
+
+// VerifyGenesis validates a Genesis Keyset (sequence == 0) JSON payload:
+// strict JCS compliance, publisher_id derivation, and signature policy
+// satisfaction (or deterministic hash identity for unsigned bridged
+// classical_witness genesis keysets at created_at == 0).
 func VerifyGenesis(rawKeysetJSON []byte) (*Descriptor, error) {
 	if _, err := jcs.Canonicalize(rawKeysetJSON); err != nil {
 		return nil, err
@@ -85,7 +198,7 @@ func VerifyGenesis(rawKeysetJSON []byte) (*Descriptor, error) {
 	if err := json.Unmarshal(rawKeysetJSON, &desc); err != nil {
 		return nil, err
 	}
-	if desc.OAPVersion != "0.5" || desc.Type != "keyset" || desc.Sequence != 0 {
+	if desc.OAPVersion != "0.5" || desc.Type != "keyset" || desc.Sequence != 0 || len(desc.Keys) == 0 {
 		return nil, fmt.Errorf("%w: expected v0.5 genesis keyset (sequence 0)", ErrInvalidKeyset)
 	}
 	wantPubID, err := ComputeGenesisPublisherID(rawKeysetJSON)
@@ -95,10 +208,97 @@ func VerifyGenesis(rawKeysetJSON []byte) (*Descriptor, error) {
 	if desc.PublisherID != wantPubID {
 		return nil, fmt.Errorf("%w: got %s, want %s", ErrPublisherIDMismatch, desc.PublisherID, wantPubID)
 	}
+	if desc.Policy == crypto.PolicyClassicalWitness && desc.CreatedAt == 0 && len(desc.Signatures) == 0 {
+		for _, k := range desc.Keys {
+			if _, err := decodeLowerHex(k.PubKey); err != nil {
+				return nil, err
+			}
+		}
+		return &desc, nil
+	}
 	if err := VerifyRecordSignatures(&desc, "keyset", rawKeysetJSON); err != nil {
 		return nil, err
 	}
 	return &desc, nil
+}
+
+// VerifyRotation validates a sequence N+1 keyset against its verified sequence N
+// predecessor, enforcing publisher_id continuity, sequence == prev.Sequence+1,
+// prev_keyset_digest matching, Strict No-Downgrade, and authorization by either
+// prev's active keys or prev.NextRecoveryCommitments (cold SLH-DSA recovery).
+func VerifyRotation(prevKSJSON []byte, nextKSJSON []byte) (*Descriptor, error) {
+	if _, err := jcs.Canonicalize(nextKSJSON); err != nil {
+		return nil, err
+	}
+	var prev, next Descriptor
+	if err := json.Unmarshal(prevKSJSON, &prev); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(nextKSJSON, &next); err != nil {
+		return nil, err
+	}
+	if next.OAPVersion != "0.5" || next.Type != "keyset" || len(next.Keys) == 0 {
+		return nil, ErrInvalidKeyset
+	}
+	if next.PublisherID != prev.PublisherID || next.Sequence != prev.Sequence+1 {
+		return nil, fmt.Errorf("%w: got (%s, seq %d), want (%s, seq %d)",
+			ErrInvalidRotation, next.PublisherID, next.Sequence, prev.PublisherID, prev.Sequence+1)
+	}
+	if next.PrevKeysetDigest != nil && *next.PrevKeysetDigest != "" {
+		wantPrevDigest, err := ComputeKeysetDigest(prevKSJSON)
+		if err != nil {
+			return nil, err
+		}
+		if *next.PrevKeysetDigest != wantPrevDigest {
+			return nil, fmt.Errorf("%w: prev_keyset_digest %s != %s", ErrInvalidRotation, *next.PrevKeysetDigest, wantPrevDigest)
+		}
+	}
+	if err := crypto.ValidatePolicyRotation(prev.Policy, next.Policy); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPolicyDowngrade, err)
+	}
+
+	// Path 1: Authorized by predecessor's active keyset satisfying prev.Policy.
+	if err := VerifyRecordSignatures(&prev, "keyset", nextKSJSON); err == nil {
+		return &next, nil
+	}
+
+	// Path 2: Emergency cold recovery via revealed SLH-DSA key committed in prev.NextRecoveryCommitments.
+	if prev.NextRecoveryCommitments != nil {
+		rec := prev.NextRecoveryCommitments
+		sigIn, err := jcs.SigningInput("keyset", nextKSJSON)
+		if err != nil {
+			return nil, err
+		}
+		nextKeyByID := make(map[string]KeyEntry, len(next.Keys))
+		for _, k := range next.Keys {
+			nextKeyByID[k.KeyID] = k
+		}
+		for _, s := range next.Signatures {
+			if s.Alg != rec.Alg {
+				continue
+			}
+			ke, ok := nextKeyByID[s.KeyID]
+			if !ok || ke.Alg != rec.Alg {
+				continue
+			}
+			pubBytes, err := decodeLowerHex(ke.PubKey)
+			if err != nil {
+				continue
+			}
+			if err := crypto.VerifyRecoveryCommitments(pubBytes, rec.BLAKE3, rec.SHA3256); err != nil {
+				continue
+			}
+			sigBytes, err := decodeLowerHex(s.Sig)
+			if err != nil {
+				continue
+			}
+			if err := crypto.Verify(s.Alg, pubBytes, sigIn, sigBytes); err == nil {
+				return &next, nil
+			}
+		}
+	}
+
+	return nil, ErrInvalidRotation
 }
 
 // VerifyRecordSignatures checks that rawRecordJSON carries valid signatures from

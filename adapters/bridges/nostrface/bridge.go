@@ -46,9 +46,10 @@ type BridgedResult struct {
 	CanonicalRootName string
 	InfoHashV1        string
 	InfoHashV2        string
+	OAPContentID      string           // Resolved from explicit ["i", "oap:..."] or complete FileTree
 	Trackers          []string
 	WebSeeds          []string
-	Tree              *filetree.Result // Non-nil when all files have SHA-256 digests
+	Tree              *filetree.Result // Non-nil when all files are present in tags with SHA-256 digests
 	MissingFileHashes []string         // Paths of files lacking SHA-256 tags in kind:2003
 }
 
@@ -127,8 +128,11 @@ func BridgeKind2003(ev *NostrEvent, supplementalSHA256 map[string]string) (*Brid
 	}
 
 	var rawFiles []rawFile
+	var rawFilesTotalSize uint64
+	var declaredSize uint64
+	var hasDeclaredSize bool
 	shaByPath := make(map[string]string)
-	var title, dTag, revision, btih, btmh string
+	var title, dTag, revision, btih, btmh, explicitOAPID string
 	var trackers, webseeds []string
 
 	for _, tag := range ev.Tags {
@@ -148,9 +152,23 @@ func BridgeKind2003(ev *NostrEvent, supplementalSHA256 map[string]string) (*Brid
 			dTag = tag[1]
 		case "x":
 			btih = strings.ToLower(tag[1])
+		case "i":
+			v := strings.ToLower(tag[1])
+			if btmh == "" && strings.HasPrefix(v, "btmh:1220") && len(v) == 9+64 {
+				btmh = v[9:]
+			} else if explicitOAPID == "" && isValidOAPContentID(v) {
+				explicitOAPID = v
+			}
 		case "btmh":
 			v := strings.ToLower(tag[1])
-			btmh = strings.TrimPrefix(v, "1220")
+			if btmh == "" {
+				btmh = strings.TrimPrefix(v, "1220")
+			}
+		case "size":
+			if sz, err := strconv.ParseUint(tag[1], 10, 64); err == nil {
+				declaredSize = sz
+				hasDeclaredSize = true
+			}
 		case "revision":
 			revision = strings.ToLower(tag[1])
 		case "openface_repo":
@@ -175,6 +193,7 @@ func BridgeKind2003(ev *NostrEvent, supplementalSHA256 map[string]string) (*Brid
 				if err != nil {
 					return nil, fmt.Errorf("%w: invalid file size %q", ErrInvalidNostrEvent, tag[2])
 				}
+				rawFilesTotalSize += sz
 				rf := rawFile{path: tag[1], size: sz}
 				if len(tag) >= 4 && len(tag[3]) == 64 {
 					rf.piecesRoot = strings.ToLower(tag[3])
@@ -234,6 +253,10 @@ func BridgeKind2003(ev *NostrEvent, supplementalSHA256 map[string]string) (*Brid
 		})
 	}
 
+	// Compacted >440 KiB kind:2003 events truncate inline ["file", ...] tags
+	// while preserving full ["size", total]. Never synthesize a partial tree root.
+	isTruncatedInline := hasDeclaredSize && rawFilesTotalSize != declaredSize
+
 	res := &BridgedResult{
 		PublisherID:       pubID,
 		GenesisKeysetJCS:  keysetJCS,
@@ -243,19 +266,47 @@ func BridgeKind2003(ev *NostrEvent, supplementalSHA256 map[string]string) (*Brid
 		CanonicalRootName: canonicalRoot,
 		InfoHashV1:        btih,
 		InfoHashV2:        btmh,
+		OAPContentID:      explicitOAPID,
 		Trackers:          trackers,
 		WebSeeds:          webseeds,
 		MissingFileHashes: missing,
 	}
 
-	if len(missing) == 0 && len(entries) > 0 {
+	if !isTruncatedInline && len(missing) == 0 && len(entries) > 0 {
 		treeRes, err := filetree.BuildTree(crypto.HashSHA256, entries)
 		if err != nil {
 			return nil, err
 		}
 		res.Tree = treeRes
+		if res.OAPContentID == "" {
+			res.OAPContentID = treeRes.ContentID
+		}
 	}
 	return res, nil
+}
+
+func isValidOAPContentID(s string) bool {
+	var rest string
+	switch {
+	case strings.HasPrefix(s, "oap:tree:"):
+		rest = s[len("oap:tree:"):]
+	case strings.HasPrefix(s, "oap:blob:"):
+		rest = s[len("oap:blob:"):]
+	default:
+		return false
+	}
+	switch {
+	case strings.HasPrefix(rest, "blake3:"):
+		rest = rest[len("blake3:"):]
+	case strings.HasPrefix(rest, "sha256:"):
+		rest = rest[len("sha256:"):]
+	case strings.HasPrefix(rest, "sha3-256:"):
+		rest = rest[len("sha3-256:"):]
+	default:
+		return false
+	}
+	_, err := crypto.ParseLowerHex32(rest)
+	return err == nil
 }
 
 // EncodeNIP19Npub encodes a 32-byte x-only BIP-340 public key as a Bech32

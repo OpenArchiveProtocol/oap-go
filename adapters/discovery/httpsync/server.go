@@ -1,10 +1,12 @@
-// Package httpsync implements the OAP v0.5 stateless HTTP discovery,
-// topological NDJSON delta-sync, JCS/CBOR content-addressed object resolution,
-// and checkpoint bootstrap profile (oap.http-sync@0.5) mounted under
-// /.well-known/open-archive/v0.5/.
+// Package httpsync implements OAP v0.5 and v0.6 stateless HTTP discovery,
+// capability negotiation (/.well-known/open-archive/v0.6/node with v0.5
+// fallback), topological NDJSON delta-sync, JCS/CBOR content-addressed object
+// resolution, and uncompressed .oap.cbor checkpoint bootstrap with optional
+// Content-Encoding: zstd transfer negotiation.
 package httpsync
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -21,8 +23,14 @@ import (
 	"openarchiveprotocol.org/oap/core/crypto"
 )
 
-// WellKnownPrefix is the collision-free HTTP mount prefix for OAP v0.5.
-const WellKnownPrefix = "/.well-known/open-archive/v0.5/"
+// WellKnownPrefixV06 is the primary OAP v0.6 HTTP mount prefix.
+const WellKnownPrefixV06 = "/.well-known/open-archive/v0.6/"
+
+// WellKnownPrefixV05 (aliased as WellKnownPrefix) is preserved during migration.
+const (
+	WellKnownPrefixV05 = "/.well-known/open-archive/v0.5/"
+	WellKnownPrefix    = WellKnownPrefixV05
+)
 
 const (
 	ContentTypeNDJSON  = "application/x-ndjson"
@@ -30,24 +38,31 @@ const (
 	ContentTypeJSON    = "application/json; charset=utf-8"
 )
 
-// ServerConfig configures an OAP v0.5 HTTP delta-sync node.
+// ServerConfig configures an OAP v0.5/v0.6 HTTP delta-sync node.
 type ServerConfig struct {
 	NodeID           string   // Optional "oap-pub:blake3:..."
 	CatalogNamespace string   // e.g. "oap-ns:nostrface.co"
-	Profiles         []string // Defaults to ["oap.core@0.5", "oap.http-sync@0.5"]
+	Profiles         []string // v0.6 profiles (defaults include oap.core@0.6, oap.http-sync@0.6, oap.https@1.0, oap.ipfs@1.0)
+	DisableV06       bool     // Test hook to simulate legacy v0.5-only peers
 }
 
-// Server exposes /.well-known/open-archive/v0.5/{node,sync,objects/*,checkpoints/*}.
+// Server exposes both /.well-known/open-archive/v0.6/* and v0.5/*.
 type Server struct {
 	cfg   ServerConfig
 	store *sqlite.Store
 	mux   *http.ServeMux
 }
 
-// NewServer constructs an HTTP handler implementing oap.http-sync@0.5.
+// NewServer constructs an HTTP handler implementing oap.http-sync@0.6 and v0.5.
 func NewServer(cfg ServerConfig, store *sqlite.Store) *Server {
 	if len(cfg.Profiles) == 0 {
-		cfg.Profiles = []string{"oap.core@0.5", "oap.http-sync@0.5"}
+		cfg.Profiles = []string{
+			"oap.core@0.6",
+			"oap.http-sync@0.6",
+			"oap.https@1.0",
+			"oap.ipfs@1.0",
+			"oap.bitcoin-opreturn@0.6",
+		}
 	}
 	if cfg.CatalogNamespace == "" {
 		cfg.CatalogNamespace = "oap-ns:default"
@@ -57,19 +72,35 @@ func NewServer(cfg ServerConfig, store *sqlite.Store) *Server {
 		store: store,
 		mux:   http.NewServeMux(),
 	}
-	s.mux.HandleFunc(WellKnownPrefix+"node", s.handleNode)
-	s.mux.HandleFunc(WellKnownPrefix+"sync", s.handleSync)
-	s.mux.HandleFunc(WellKnownPrefix+"objects/", s.handleObjects)
-	s.mux.HandleFunc(WellKnownPrefix+"checkpoints/latest", s.handleCheckpointsLatest)
-	s.mux.HandleFunc(WellKnownPrefix+"checkpoints/", s.handleCheckpointBundle)
+
+	s.mountVersion(WellKnownPrefixV05, "0.5")
+	if !cfg.DisableV06 {
+		s.mountVersion(WellKnownPrefixV06, "0.6")
+	}
 	return s
+}
+
+func (s *Server) mountVersion(prefix string, specVer string) {
+	s.mux.HandleFunc(prefix+"node", func(w http.ResponseWriter, r *http.Request) {
+		s.handleNode(w, r, specVer)
+	})
+	s.mux.HandleFunc(prefix+"sync", s.handleSync)
+	s.mux.HandleFunc(prefix+"objects/", func(w http.ResponseWriter, r *http.Request) {
+		s.handleObjects(w, r, prefix)
+	})
+	s.mux.HandleFunc(prefix+"checkpoints/latest", func(w http.ResponseWriter, r *http.Request) {
+		s.handleCheckpointsLatest(w, r, prefix, specVer)
+	})
+	s.mux.HandleFunc(prefix+"checkpoints/", func(w http.ResponseWriter, r *http.Request) {
+		s.handleCheckpointBundle(w, r, prefix, specVer)
+	})
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
-func (s *Server) handleNode(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleNode(w http.ResponseWriter, r *http.Request, specVer string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -85,13 +116,20 @@ func (s *Server) handleNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	profiles := s.cfg.Profiles
+	if specVer == "0.5" {
+		profiles = []string{"oap.core@0.5", "oap.http-sync@0.5"}
+	}
 	resp := map[string]any{
 		"oap_version":         "0.5",
 		"node_id":             s.cfg.NodeID,
 		"catalog_namespace":   s.cfg.CatalogNamespace,
-		"profiles":            s.cfg.Profiles,
+		"profiles":            profiles,
 		"supported_encodings": []string{"application/json", ContentTypeOAPCBOR},
 		"latest_cursor":       strconv.FormatInt(latestCursor, 10),
+	}
+	if specVer == "0.6" {
+		resp["spec_version"] = "0.6"
 	}
 	if latestChkSeq != nil {
 		resp["latest_checkpoint_sequence"] = *latestChkSeq
@@ -160,12 +198,12 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleObjects(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleObjects(w http.ResponseWriter, r *http.Request, prefix string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	encodedID := strings.TrimPrefix(r.URL.Path, WellKnownPrefix+"objects/")
+	encodedID := strings.TrimPrefix(r.URL.Path, prefix+"objects/")
 	objectID, err := url.PathUnescape(encodedID)
 	if err != nil || objectID == "" {
 		http.Error(w, "invalid object_id", http.StatusBadRequest)
@@ -182,7 +220,6 @@ func (s *Server) handleObjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Immutable content-addressed IDs can be cached indefinitely by HTTP mirrors.
 	if strings.HasPrefix(objectID, "oap-treeobj:") ||
 		strings.HasPrefix(objectID, "oap-manifest:") ||
 		strings.HasPrefix(objectID, "oap-event:") ||
@@ -205,7 +242,7 @@ func (s *Server) handleObjects(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(jcsBytes)
 }
 
-func (s *Server) handleCheckpointsLatest(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCheckpointsLatest(w http.ResponseWriter, r *http.Request, prefix string, specVer string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -218,18 +255,30 @@ func (s *Server) handleCheckpointsLatest(w http.ResponseWriter, r *http.Request)
 	nsTag := bitcoin.NamespaceTag(s.cfg.CatalogNamespace)
 
 	formatDesc := func(row sqlite.CheckpointRow) map[string]any {
+		b3, _ := crypto.Hash(crypto.HashBLAKE3, row.BundleCBOR)
+		s256 := sha256.Sum256(row.BundleCBOR)
 		m := map[string]any{
 			"sequence":      row.Sequence,
 			"checkpoint_id": row.CheckpointID,
-			"bundle_url":    fmt.Sprintf("%scheckpoints/%d.oap.cbor", WellKnownPrefix, row.Sequence),
+			"bundle_url":    fmt.Sprintf("%scheckpoints/%d.oap.cbor", prefix, row.Sequence),
+			"bundle_blake3": hex.EncodeToString(b3[:]),
+			"bundle_sha256": hex.EncodeToString(s256[:]),
 		}
 		if row.AnchorTxID != "" {
-			m["anchor"] = map[string]any{
-				"profile":    "oap.bitcoin-opreturn@0.5",
+			anchorProf := "oap.bitcoin-opreturn@0.5"
+			if specVer == "0.6" && row.BTIH != "" {
+				anchorProf = "oap.bitcoin-opreturn@0.6"
+			}
+			anchorMap := map[string]any{
+				"profile":    anchorProf,
 				"txid":       row.AnchorTxID,
 				"vout":       0,
 				"baton_vout": 1,
 			}
+			if row.BTIH != "" {
+				anchorMap["btih"] = row.BTIH
+			}
+			m["anchor"] = anchorMap
 		}
 		return m
 	}
@@ -239,6 +288,9 @@ func (s *Server) handleCheckpointsLatest(w http.ResponseWriter, r *http.Request)
 		"catalog_namespace":       s.cfg.CatalogNamespace,
 		"namespace_tag_hex":       hex.EncodeToString(nsTag[:]),
 		"incremental_checkpoints": []map[string]any{},
+	}
+	if specVer == "0.6" {
+		out["spec_version"] = "0.6"
 	}
 	if baseFull != nil {
 		out["baseline_full_checkpoint"] = formatDesc(*baseFull)
@@ -255,12 +307,12 @@ func (s *Server) handleCheckpointsLatest(w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(out)
 }
 
-func (s *Server) handleCheckpointBundle(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCheckpointBundle(w http.ResponseWriter, r *http.Request, prefix string, specVer string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	name := strings.TrimPrefix(r.URL.Path, WellKnownPrefix+"checkpoints/")
+	name := strings.TrimPrefix(r.URL.Path, prefix+"checkpoints/")
 	seqStr := strings.TrimSuffix(name, ".oap.cbor")
 	seq64, err := strconv.ParseUint(seqStr, 10, 32)
 	if err != nil {
@@ -280,5 +332,30 @@ func (s *Server) handleCheckpointBundle(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", ContentTypeOAPCBOR)
 	w.Header().Set("X-OAP-Bundle-BLAKE3", hex.EncodeToString(b3[:]))
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Vary", "Accept-Encoding")
+
+	if specVer == "0.6" && acceptsEncoding(r.Header.Get("Accept-Encoding"), "zstd") {
+		w.Header().Set("Content-Encoding", "zstd")
+		_, _ = w.Write(EncodeZstdFrame(bundle))
+		return
+	}
 	_, _ = w.Write(bundle)
+}
+
+func acceptsEncoding(hdr string, token string) bool {
+	for _, part := range strings.Split(hdr, ",") {
+		sub := strings.TrimSpace(part)
+		if semi := strings.IndexByte(sub, ';'); semi >= 0 {
+			params := strings.TrimSpace(sub[semi+1:])
+			sub = strings.TrimSpace(sub[:semi])
+			if strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0") &&
+				!strings.Contains(params, "q=0.") {
+				continue
+			}
+		}
+		if strings.EqualFold(sub, token) {
+			return true
+		}
+	}
+	return false
 }

@@ -4,10 +4,12 @@
 package manifest
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"openarchiveprotocol.org/oap/core/crypto"
@@ -382,17 +384,114 @@ func VerifyManifest(rawJSON []byte, ks *keyset.Descriptor) (*Manifest, error) {
 	}
 
 	if ks != nil {
-		if m.SigMode == "batch_aggregated" {
+		switch m.SigMode {
+		case "batch_aggregated":
 			if err := VerifyRecordBatchProof("manifest", rawJSON, m.BatchProof, ks); err != nil {
 				return nil, err
 			}
-		} else {
+		case "bridged_nostr_nip01":
+			if err := verifyBridgedNostrManifest(&m, ks); err != nil {
+				return nil, err
+			}
+		default:
 			if err := keyset.VerifyRecordSignatures(ks, "manifest", rawJSON); err != nil {
 				return nil, err
 			}
 		}
 	}
 	return &m, nil
+}
+
+func verifyBridgedNostrManifest(m *Manifest, ks *keyset.Descriptor) error {
+	if ks.Policy != crypto.PolicyClassicalWitness || len(ks.Keys) != 1 || ks.Keys[0].Alg != crypto.SigSecp256k1Schnorr {
+		return fmt.Errorf("%w: bridged_nostr_nip01 requires single secp256k1-schnorr classical_witness keyset", ErrInvalidManifest)
+	}
+	rawEvAny, ok := m.Provenance["nostr_event"]
+	if !ok {
+		return fmt.Errorf("%w: missing provenance.nostr_event", ErrInvalidManifest)
+	}
+	evBytes, err := json.Marshal(rawEvAny)
+	if err != nil {
+		return err
+	}
+	var ev struct {
+		ID        string     `json:"id"`
+		PubKey    string     `json:"pubkey"`
+		CreatedAt int64      `json:"created_at"`
+		Kind      int        `json:"kind"`
+		Tags      [][]string `json:"tags"`
+		Content   string     `json:"content"`
+		Sig       string     `json:"sig"`
+	}
+	if err := json.Unmarshal(evBytes, &ev); err != nil {
+		return err
+	}
+	if ev.Kind != 2003 || strings.ToLower(ev.PubKey) != ks.Keys[0].PubKey || m.CreatedAt != ev.CreatedAt {
+		return fmt.Errorf("%w: bridged kind:2003 header mismatch", ErrInvalidManifest)
+	}
+	wantID, err := crypto.ParseLowerHex32(ev.ID)
+	if err != nil {
+		return err
+	}
+	pubBytes, err := hex.DecodeString(ev.PubKey)
+	if err != nil || len(pubBytes) != crypto.BIP340PublicKeySize {
+		return ErrInvalidManifest
+	}
+	sigBytes, err := hex.DecodeString(ev.Sig)
+	if err != nil || len(sigBytes) != crypto.BIP340SignatureSize {
+		return ErrInvalidManifest
+	}
+	tags := ev.Tags
+	if tags == nil {
+		tags = [][]string{}
+	}
+	var sb strings.Builder
+	enc := json.NewEncoder(&sb)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode([]any{0, ev.PubKey, ev.CreatedAt, ev.Kind, tags, ev.Content}); err != nil {
+		return err
+	}
+	computedID := sha256.Sum256([]byte(strings.TrimSuffix(sb.String(), "\n")))
+	if computedID != wantID {
+		return fmt.Errorf("%w: NIP-01 event id mismatch", ErrInvalidManifest)
+	}
+	if err := crypto.VerifySchnorrDigest32(pubBytes, computedID, sigBytes); err != nil {
+		return err
+	}
+	shaByPath := map[string]string{}
+	for _, t := range ev.Tags {
+		if len(t) >= 3 && t[0] == "sha256" {
+			shaByPath[t[1]] = strings.ToLower(t[2])
+		}
+	}
+	var entries []filetree.Entry
+	for _, t := range ev.Tags {
+		if len(t) >= 3 && t[0] == "file" {
+			if filetree.ShouldExcludeComponent(t[1], false) {
+				continue
+			}
+			sz, err := strconv.ParseUint(t[2], 10, 64)
+			if err != nil {
+				return err
+			}
+			sha := shaByPath[t[1]]
+			if sha == "" && len(t) >= 5 && len(t[4]) == 64 {
+				sha = strings.ToLower(t[4])
+			}
+			if sha == "" {
+				return fmt.Errorf("%w: bridged manifest missing signed sha256 for %s", ErrInvalidManifest, t[1])
+			}
+			entries = append(entries, filetree.Entry{Path: t[1], Size: sz, Hash: "sha256:" + sha})
+		}
+	}
+	treeRes, err := filetree.BuildTree(crypto.HashSHA256, entries)
+	if err != nil {
+		return err
+	}
+	if treeRes.ContentID != m.Content.ID {
+		return fmt.Errorf("%w: bridged tree %s != manifest content.id %s", ErrInvalidManifest, treeRes.ContentID, m.Content.ID)
+	}
+	return nil
 }
 
 // ComputeLocationID derives "oap-loc:blake3:<hex>" omitting location_id and signatures.

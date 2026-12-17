@@ -48,18 +48,30 @@ type PackResult struct {
 	MagnetURI   string
 }
 
-// PirateFacePieceLength implements the Canonical Packing Standard v1/v1.1
-// piece-length ladder: 256 KiB..64 MiB targeting <= 2000 pieces, scaling to
-// 128/256 MiB above 57,000 pieces.
+// PirateFacePieceLength implements the OAP v0.6 / Canonical Packing Standard
+// v1.1 exact integer piece-length ladder: 256 KiB..64 MiB while totalBytes >
+// 2000*P, scaling to 128/256 MiB while totalBytes > 57000*P.
 func PirateFacePieceLength(totalBytes uint64) int {
-	exp := uint(18) // 256 KiB
-	for exp < 26 && float64(totalBytes)/float64(uint64(1)<<exp) > 2000 {
-		exp++
+	p := uint64(1 << 18) // 256 KiB
+	for p < (1<<26) && totalBytes > 2000*p {
+		p *= 2
 	}
-	for float64(totalBytes)/float64(uint64(1)<<exp) > 57000 && exp < 28 {
-		exp++
+	for p < (1<<28) && totalBytes > 57000*p {
+		p *= 2
 	}
-	return 1 << exp
+	return int(p)
+}
+
+// PackCheckpointCBOR packages uncompressed checkpoint.oap.cbor bytes into the
+// canonical single-file OAP v0.6 hybrid info dictionary (name "oap-checkpoint",
+// path ["checkpoint.oap.cbor"], zero .pad entries) and returns its 20-byte BTIH.
+func PackCheckpointCBOR(cborBytes []byte) (*PackResult, error) {
+	return PackInMemory([]FileInput{
+		{Path: "checkpoint.oap.cbor", Data: cborBytes},
+	}, PackOptions{
+		RootName: "oap-checkpoint",
+		HashAlg:  crypto.HashBLAKE3,
+	})
 }
 
 // BEP52PiecesRoot computes the 16 KiB block SHA-256 Merkle root of data

@@ -1,5 +1,5 @@
 // Package sqlite provides the pure-Go SQLite storage adapter (modernc.org/sqlite)
-// for OAP Core objects, topological NDJSON delta-sync cursors, catalog
+// for OAP Core objects, topological NDJSON delta-sync cursors, v0.5/v0.6 catalog
 // checkpoints, and Bitcoin OP_RETURN UTXO baton tips.
 package sqlite
 
@@ -43,10 +43,11 @@ type CheckpointRow struct {
 	HeaderJCS    []byte
 	BundleCBOR   []byte
 	AnchorTxID   string
+	BTIH         string
 	CreatedAt    int64
 }
 
-// Store wraps a pure-Go SQLite database initialized with OAP v0.5 tables.
+// Store wraps a pure-Go SQLite database initialized with OAP v0.5/v0.6 tables.
 type Store struct {
 	db *sql.DB
 }
@@ -81,6 +82,7 @@ CREATE TABLE IF NOT EXISTS oap_checkpoints (
 	header_jcs    BLOB NOT NULL,
 	bundle_cbor   BLOB NOT NULL,
 	anchor_txid   TEXT NOT NULL DEFAULT '',
+	btih          TEXT NOT NULL DEFAULT '',
 	created_at    INTEGER NOT NULL
 );
 
@@ -100,13 +102,12 @@ CREATE TABLE IF NOT EXISTS oap_baton_tips (
 `
 
 // Open opens or creates a SQLite catalog store at dsn (e.g. ":memory:" or a
-// file path) and runs idempotent OAP v0.5 schema migrations.
+// file path) and runs idempotent OAP v0.5/v0.6 schema migrations.
 func Open(ctx context.Context, dsn string) (*Store, error) {
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	// Ensure single writer / clean ":memory:" sharing inside one sql.DB handle.
 	db.SetMaxOpenConns(1)
 	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON;`); err != nil {
 		_ = db.Close()
@@ -116,6 +117,8 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// Backfill btih column on existing pre-v0.6 SQLite databases.
+	_, _ = db.ExecContext(ctx, `ALTER TABLE oap_checkpoints ADD COLUMN btih TEXT NOT NULL DEFAULT '';`)
 	return &Store{db: db}, nil
 }
 
@@ -131,7 +134,7 @@ func (s *Store) PutObject(
 	objectID string,
 	objectType string,
 	publisherID string,
-	 contentID string,
+	contentID string,
 	jcsBytes []byte,
 	createdAt int64,
 ) (cursor int64, err error) {
@@ -216,13 +219,19 @@ func (s *Store) GetObjectJCS(ctx context.Context, objectID string) ([]byte, erro
 	return nil, err
 }
 
-// GetKeyset loads a specific verified Keyset Descriptor by (publisherID, sequence).
-func (s *Store) GetKeyset(ctx context.Context, publisherID string, sequence uint64) (*keyset.Descriptor, error) {
+// GetKeysetJCS retrieves the raw canonical JCS bytes of (publisherID, sequence).
+func (s *Store) GetKeysetJCS(ctx context.Context, publisherID string, sequence uint64) ([]byte, error) {
 	var raw []byte
 	err := s.db.QueryRowContext(ctx, `
 		SELECT jcs_json FROM oap_objects
 		WHERE object_type = 'keyset' AND publisher_id = ? AND keyset_sequence = ?
 	`, publisherID, int64(sequence)).Scan(&raw)
+	return raw, err
+}
+
+// GetKeyset loads a specific verified Keyset Descriptor by (publisherID, sequence).
+func (s *Store) GetKeyset(ctx context.Context, publisherID string, sequence uint64) (*keyset.Descriptor, error) {
+	raw, err := s.GetKeysetJCS(ctx, publisherID, sequence)
 	if err != nil {
 		return nil, err
 	}
@@ -231,6 +240,56 @@ func (s *Store) GetKeyset(ctx context.Context, publisherID string, sequence uint
 		return nil, err
 	}
 	return &desc, nil
+}
+
+// ListAuthorityKeysetsJCS returns contiguous JCS keyset bytes [0..maxSeq] for authorityID.
+func (s *Store) ListAuthorityKeysetsJCS(ctx context.Context, authorityID string, maxSeq uint64) ([][]byte, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT jcs_json FROM oap_objects
+		WHERE object_type = 'keyset' AND publisher_id = ? AND keyset_sequence <= ?
+		ORDER BY keyset_sequence ASC
+	`, authorityID, int64(maxSeq))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][]byte
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		out = append(out, raw)
+	}
+	return out, rows.Err()
+}
+
+// ListAllCatalogObjects returns all non-checkpoint catalog objects in topological
+// sync-cursor order alongside their CatalogObject representations.
+func (s *Store) ListAllCatalogObjects(ctx context.Context) ([]checkpoint.CatalogObject, [][]byte, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT o.object_id, o.jcs_json
+		FROM oap_sync_log l
+		JOIN oap_objects o ON o.object_id = l.object_id
+		WHERE o.object_type != 'checkpoint'
+		ORDER BY l.cursor ASC
+	`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var objs []checkpoint.CatalogObject
+	var jcsList [][]byte
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, nil, err
+		}
+		objs = append(objs, checkpoint.CatalogObject{ObjectID: id, JCSBytes: raw})
+		jcsList = append(jcsList, raw)
+	}
+	return objs, jcsList, rows.Err()
 }
 
 // IngestVerifiedRecord cryptographically validates rawRecordJSON (enforcing
@@ -262,16 +321,11 @@ func (s *Store) IngestVerifiedRecord(ctx context.Context, rawRecordJSON []byte) 
 			c, err := s.putObjectWithKeysetSeq(ctx, verified.PublisherID, "keyset", verified.PublisherID, 0, "", canon, verified.CreatedAt)
 			return verified.PublisherID, c, err
 		}
-		prevKS, err := s.GetKeyset(ctx, ks.PublisherID, ks.Sequence-1)
+		prevRaw, err := s.GetKeysetJCS(ctx, ks.PublisherID, ks.Sequence-1)
 		if err != nil {
 			return "", 0, fmt.Errorf("%w: keyset (%s, seq %d)", ErrMissingPrerequisite, ks.PublisherID, ks.Sequence-1)
 		}
-		if prevKS.Policy == "hybrid_required" || prevKS.Policy == "pq_only" {
-			if ks.Policy != "hybrid_required" && ks.Policy != "pq_only" {
-				return "", 0, fmt.Errorf("oap/sqlite: policy downgrade rejected on %s", ks.PublisherID)
-			}
-		}
-		if err := keyset.VerifyRecordSignatures(&ks, "keyset", canon); err != nil {
+		if _, err := keyset.VerifyRotation(prevRaw, canon); err != nil {
 			return "", 0, err
 		}
 		objKey := fmt.Sprintf("%s#%d", ks.PublisherID, ks.Sequence)
@@ -370,6 +424,35 @@ func (s *Store) IngestVerifiedRecord(ctx context.Context, rawRecordJSON []byte) 
 	}
 }
 
+// ReverifyAll runs full cryptographic and structural re-verification across
+// every stored object in topological sync order and checks catalog Super-Roots
+// against the latest stored checkpoint (if present).
+func (s *Store) ReverifyAll(ctx context.Context) (objectCount int, blake3RootHex string, sha3RootHex string, err error) {
+	staging, err := Open(ctx, ":memory:")
+	if err != nil {
+		return 0, "", "", err
+	}
+	defer staging.Close()
+
+	objs, jcsList, err := s.ListAllCatalogObjects(ctx)
+	if err != nil {
+		return 0, "", "", err
+	}
+	for _, raw := range jcsList {
+		if _, _, err := staging.IngestVerifiedRecord(ctx, raw); err != nil {
+			return 0, "", "", err
+		}
+	}
+	if len(objs) == 0 {
+		return 0, "", "", nil
+	}
+	b3, s3, err := checkpoint.ComputeSuperRoots(objs)
+	if err != nil {
+		return 0, "", "", err
+	}
+	return len(objs), fmt.Sprintf("%x", b3[:]), fmt.Sprintf("%x", s3[:]), nil
+}
+
 // LatestCursor returns the highest monotonic sync cursor (0 if empty).
 func (s *Store) LatestCursor(ctx context.Context) (int64, error) {
 	var c sql.NullInt64
@@ -436,20 +519,34 @@ func (s *Store) ListSyncAfter(ctx context.Context, afterCursor int64, limit int,
 	return out, hasMore, nil
 }
 
-// PutCheckpoint stores a verified checkpoint header, CBOR snapshot bundle, and
-// optional Bitcoin anchor txid.
+// PutCheckpoint stores a verified checkpoint header, CBOR snapshot bundle,
+// optional Bitcoin anchor txid, and optional BTIH locator.
 func (s *Store) PutCheckpoint(ctx context.Context, row CheckpointRow) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT OR REPLACE INTO oap_checkpoints
-			(sequence, checkpoint_id, mode, header_jcs, bundle_cbor, anchor_txid, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, int64(row.Sequence), row.CheckpointID, row.Mode, row.HeaderJCS, row.BundleCBOR, row.AnchorTxID, row.CreatedAt)
+			(sequence, checkpoint_id, mode, header_jcs, bundle_cbor, anchor_txid, btih, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, int64(row.Sequence), row.CheckpointID, row.Mode, row.HeaderJCS, row.BundleCBOR, row.AnchorTxID, row.BTIH, row.CreatedAt)
 	if err != nil {
 		return err
 	}
-	// Also expose checkpoint header via /.well-known/open-archive/v0.5/objects/<checkpoint_id>
 	_, err = s.putObjectWithKeysetSeq(ctx, row.CheckpointID, "checkpoint", "", 0, "", row.HeaderJCS, row.CreatedAt)
 	return err
+}
+
+// GetCheckpoint returns a full persisted CheckpointRow by sequence.
+func (s *Store) GetCheckpoint(ctx context.Context, sequence uint32) (*CheckpointRow, error) {
+	var r CheckpointRow
+	var seq64 int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT sequence, checkpoint_id, mode, header_jcs, bundle_cbor, anchor_txid, btih, created_at
+		FROM oap_checkpoints WHERE sequence = ?
+	`, int64(sequence)).Scan(&seq64, &r.CheckpointID, &r.Mode, &r.HeaderJCS, &r.BundleCBOR, &r.AnchorTxID, &r.BTIH, &r.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	r.Sequence = uint32(seq64)
+	return &r, nil
 }
 
 // GetCheckpointBundle returns the raw Deterministic CBOR bundle for sequence.
@@ -475,11 +572,11 @@ func (s *Store) LatestCheckpoints(ctx context.Context) (baselineFull *Checkpoint
 	var full CheckpointRow
 	var seq64 int64
 	err = s.db.QueryRowContext(ctx, `
-		SELECT sequence, checkpoint_id, mode, header_jcs, anchor_txid, created_at
+		SELECT sequence, checkpoint_id, mode, header_jcs, bundle_cbor, anchor_txid, btih, created_at
 		FROM oap_checkpoints
 		WHERE mode = 'full'
 		ORDER BY sequence DESC LIMIT 1
-	`).Scan(&seq64, &full.CheckpointID, &full.Mode, &full.HeaderJCS, &full.AnchorTxID, &full.CreatedAt)
+	`).Scan(&seq64, &full.CheckpointID, &full.Mode, &full.HeaderJCS, &full.BundleCBOR, &full.AnchorTxID, &full.BTIH, &full.CreatedAt)
 	if err == nil {
 		full.Sequence = uint32(seq64)
 		baselineFull = &full
@@ -492,7 +589,7 @@ func (s *Store) LatestCheckpoints(ctx context.Context) (baselineFull *Checkpoint
 		minSeq = int64(baselineFull.Sequence)
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT sequence, checkpoint_id, mode, header_jcs, anchor_txid, created_at
+		SELECT sequence, checkpoint_id, mode, header_jcs, bundle_cbor, anchor_txid, btih, created_at
 		FROM oap_checkpoints
 		WHERE mode = 'incremental' AND sequence > ?
 		ORDER BY sequence ASC
@@ -504,7 +601,7 @@ func (s *Store) LatestCheckpoints(ctx context.Context) (baselineFull *Checkpoint
 	for rows.Next() {
 		var r CheckpointRow
 		var s64 int64
-		if err := rows.Scan(&s64, &r.CheckpointID, &r.Mode, &r.HeaderJCS, &r.AnchorTxID, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&s64, &r.CheckpointID, &r.Mode, &r.HeaderJCS, &r.BundleCBOR, &r.AnchorTxID, &r.BTIH, &r.CreatedAt); err != nil {
 			return nil, nil, nil, err
 		}
 		r.Sequence = uint32(s64)
@@ -513,21 +610,21 @@ func (s *Store) LatestCheckpoints(ctx context.Context) (baselineFull *Checkpoint
 	return baselineFull, incrementals, latestSeq, rows.Err()
 }
 
-// GetPeerCursor retrieves the last synced cursor for peerURL (0 if unseen).
-func (s *Store) GetPeerCursor(ctx context.Context, peerURL string) (int64, error) {
+// GetPeerCursor retrieves the last synced cursor for peerScopeKey (0 if unseen).
+func (s *Store) GetPeerCursor(ctx context.Context, peerScopeKey string) (int64, error) {
 	var c int64
-	err := s.db.QueryRowContext(ctx, `SELECT last_cursor FROM oap_peer_cursors WHERE peer_url = ?`, peerURL).Scan(&c)
+	err := s.db.QueryRowContext(ctx, `SELECT last_cursor FROM oap_peer_cursors WHERE peer_url = ?`, peerScopeKey).Scan(&c)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
 	return c, err
 }
 
-// SetPeerCursor updates the synced cursor checkpoint for peerURL.
-func (s *Store) SetPeerCursor(ctx context.Context, peerURL string, cursor int64) error {
+// SetPeerCursor updates the synced cursor checkpoint for peerScopeKey.
+func (s *Store) SetPeerCursor(ctx context.Context, peerScopeKey string, cursor int64) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT OR REPLACE INTO oap_peer_cursors (peer_url, last_cursor, updated_at)
 		VALUES (?, ?, ?)
-	`, peerURL, cursor, time.Now().Unix())
+	`, peerScopeKey, cursor, time.Now().Unix())
 	return err
 }
