@@ -124,6 +124,7 @@ func TestConformance02PackingV11(t *testing.T) {
 		Vectors []struct {
 			Name                string           `json:"name"`
 			ExpectedOAPBlake3ID string           `json:"expected_oap_blake3_id"`
+			ExpectedOAPSHA256ID string           `json:"expected_oap_sha256_id"`
 			Entries             []filetree.Entry `json:"entries"`
 		} `json:"vectors"`
 	}
@@ -141,6 +142,24 @@ func TestConformance02PackingV11(t *testing.T) {
 		}
 		if rebuilt.ContentID != v.ExpectedOAPBlake3ID {
 			t.Fatalf("%s: ContentID = %s, want %s", v.Name, rebuilt.ContentID, v.ExpectedOAPBlake3ID)
+		}
+		if v.ExpectedOAPSHA256ID != "" {
+			shaEntries := make([]filetree.Entry, len(v.Entries))
+			for i, e := range v.Entries {
+				shaEntries[i] = filetree.Entry{
+					Path:           e.Path,
+					Size:           e.Size,
+					Hash:           "sha256:" + e.SHA256,
+					BTMHPiecesRoot: e.BTMHPiecesRoot,
+				}
+			}
+			shaTree, err := filetree.BuildTree(crypto.HashSHA256, shaEntries)
+			if err != nil {
+				t.Fatalf("%s: BuildTree(sha256): %v", v.Name, err)
+			}
+			if shaTree.ContentID != v.ExpectedOAPSHA256ID {
+				t.Fatalf("%s: SHA256 ContentID = %s, want %s", v.Name, shaTree.ContentID, v.ExpectedOAPSHA256ID)
+			}
 		}
 	}
 }

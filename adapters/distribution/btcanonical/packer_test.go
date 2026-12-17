@@ -41,6 +41,37 @@ func TestCanonicalPackingV11OfflineGoldenVector(t *testing.T) {
 	}
 }
 
+func TestCanonicalPackingV11Exact477ByteVector(t *testing.T) {
+	// Exact 477-byte Canonical Packing Standard v1.1 conformance vector shared
+	// across open-weights (hf-archiver.mjs), OpenFace v0.4.3+, and OAP v0.5.
+	res, err := PackInMemory([]FileInput{
+		{Path: "a.txt", Data: []byte("hello")},
+		{Path: "a/b", Data: bytes.Repeat([]byte("x"), 16385)},
+	}, PackOptions{
+		RootName:    "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0",
+		PieceLength: 256 * 1024,
+		PadLastFile: true,
+		PadIndexed:  true,
+		HashAlg:     crypto.HashSHA256,
+	})
+	if err != nil {
+		t.Fatalf("PackInMemory: %v", err)
+	}
+	if len(res.InfoBytes) != 477 {
+		t.Fatalf("InfoBytes len = %d, want 477", len(res.InfoBytes))
+	}
+	if res.InfoHashV1 != "74315edc8eadb7c1473b4d10134190175f932a36" {
+		t.Fatalf("InfoHashV1 = %s, want 74315edc8eadb7c1473b4d10134190175f932a36", res.InfoHashV1)
+	}
+	if res.InfoHashV2 != "d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815" {
+		t.Fatalf("InfoHashV2 = %s, want d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815", res.InfoHashV2)
+	}
+	const wantTreeID = "oap:tree:sha256:af27def061b9446adbaf37af63fd72649c1fa5d07f0281c66899efd315445f6b"
+	if res.Tree.ContentID != wantTreeID {
+		t.Fatalf("Tree.ContentID = %s, want %s", res.Tree.ContentID, wantTreeID)
+	}
+}
+
 func TestPieceLengthLadderBoundaries(t *testing.T) {
 	const KiB = 1024
 	const MiB = 1024 * 1024
