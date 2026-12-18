@@ -1,7 +1,8 @@
 // Package lifecycle implements OAP v0.5 Publication Lifecycle Events
 // (publish, update, new_version, supersede, revoke, tombstone, rotate_keys)
 // and a deterministic, order-independent state machine supporting quarantine
-// buffering, equivocation tie-breaking, and cold SLH-DSA-SHA2-128s recovery.
+// buffering, equivocation tie-breaking, and mechanical lowest-base-sequence
+// cold SLH-DSA-SHA2-128s recovery with competing-reveal tie-breaking.
 package lifecycle
 
 import (
@@ -40,9 +41,9 @@ const (
 )
 
 var (
-	ErrInvalidEvent       = errors.New("oap/lifecycle: invalid lifecycle event")
-	ErrEventIDMismatch    = errors.New("oap/lifecycle: deterministic event_id mismatch")
-	ErrQuarantineFull     = errors.New("oap/lifecycle: out-of-order quarantine buffer full")
+	ErrInvalidEvent        = errors.New("oap/lifecycle: invalid lifecycle event")
+	ErrEventIDMismatch     = errors.New("oap/lifecycle: deterministic event_id mismatch")
+	ErrQuarantineFull      = errors.New("oap/lifecycle: out-of-order quarantine buffer full")
 	ErrUnknownTargetKeyset = errors.New("oap/lifecycle: base keyset for cold recovery not found")
 )
 
@@ -194,6 +195,7 @@ type ItemState struct {
 type appliedEventRecord struct {
 	ev            *Event
 	rawJSON       []byte
+	keysetDigest  string
 	tier          VerificationTier
 	checkpointSeq uint64
 }
@@ -203,13 +205,22 @@ type quarantinedEvent struct {
 	checkpointSeq uint64
 }
 
+type coldRecoveryRecord struct {
+	keysetDigest  string
+	checkpointSeq uint64
+}
+
 // Engine resolves out-of-order OAP keysets and lifecycle events deterministically.
 type Engine struct {
 	maxQuarantine int
 	// publisher_id -> sequence -> verified keyset descriptor
 	keysets map[string]map[uint64]*keyset.Descriptor
-	// publisher_id -> sequence -> true if established via pre-committed cold SLH-DSA recovery
-	coldRecoveredSeq map[string]map[uint64]bool
+	// publisher_id -> sequence -> canonical JCS bytes of active keyset
+	keysetJCS map[string]map[uint64][]byte
+	// publisher_id -> sequence -> winning cold SLH-DSA recovery metadata
+	coldRecovered map[string]map[uint64]coldRecoveryRecord
+	// publisher_id -> true if competing cold-recovery reveals occurred at identical base sequence
+	publisherEquivocated map[string]bool
 	// logical_item_id -> sequence -> winning appliedEventRecord
 	itemStreams map[string]map[uint64]appliedEventRecord
 	// logical_item_id -> true if conflicting valid events at same sequence were seen
@@ -223,12 +234,29 @@ func NewEngine(maxQuarantine int) *Engine {
 		maxQuarantine = 4096
 	}
 	return &Engine{
-		maxQuarantine:    maxQuarantine,
-		keysets:          make(map[string]map[uint64]*keyset.Descriptor),
-		coldRecoveredSeq: make(map[string]map[uint64]bool),
-		itemStreams:      make(map[string]map[uint64]appliedEventRecord),
-		equivocated:      make(map[string]bool),
+		maxQuarantine:        maxQuarantine,
+		keysets:              make(map[string]map[uint64]*keyset.Descriptor),
+		keysetJCS:            make(map[string]map[uint64][]byte),
+		coldRecovered:        make(map[string]map[uint64]coldRecoveryRecord),
+		publisherEquivocated: make(map[string]bool),
+		itemStreams:          make(map[string]map[uint64]appliedEventRecord),
+		equivocated:          make(map[string]bool),
 	}
+}
+
+// IsPublisherEquivocated reports whether two distinct valid cold-recovery
+// reveals competed at the same base keyset sequence for publisherID.
+func (e *Engine) IsPublisherEquivocated(publisherID string) bool {
+	return e.publisherEquivocated[publisherID]
+}
+
+// ActiveKeyset returns the currently active verified keyset for (publisherID, sequence), if present.
+func (e *Engine) ActiveKeyset(publisherID string, sequence uint64) (*keyset.Descriptor, bool) {
+	pm := e.keysets[publisherID]
+	if pm == nil || pm[sequence] == nil {
+		return nil, false
+	}
+	return pm[sequence], true
 }
 
 func tierForPolicy(p crypto.Policy, checkpointSeq uint64) VerificationTier {
@@ -244,25 +272,28 @@ func tierForPolicy(p crypto.Policy, checkpointSeq uint64) VerificationTier {
 }
 
 // IngestKeyset validates and registers a Genesis (sequence == 0) or hot-rotated
-// Keyset Descriptor (sequence > 0, signed by its own active keys after checking
-// Strict No-Downgrade against sequence - 1), then drains quarantined events.
+// Keyset Descriptor (sequence > 0, enforcing Trusted-Genesis Binding and Strict
+// No-Downgrade against sequence - 1), then drains quarantined events.
 func (e *Engine) IngestKeyset(rawKeysetJSON []byte) (*keyset.Descriptor, error) {
-	if _, err := jcs.Canonicalize(rawKeysetJSON); err != nil {
+	canon, err := jcs.Canonicalize(rawKeysetJSON)
+	if err != nil {
 		return nil, err
 	}
 	var desc keyset.Descriptor
-	if err := json.Unmarshal(rawKeysetJSON, &desc); err != nil {
+	if err := json.Unmarshal(canon, &desc); err != nil {
 		return nil, err
 	}
 	if desc.Sequence == 0 {
-		verified, err := keyset.VerifyGenesis(rawKeysetJSON)
+		verified, err := keyset.VerifyGenesis(canon)
 		if err != nil {
 			return nil, err
 		}
 		if e.keysets[verified.PublisherID] == nil {
 			e.keysets[verified.PublisherID] = make(map[uint64]*keyset.Descriptor)
+			e.keysetJCS[verified.PublisherID] = make(map[uint64][]byte)
 		}
 		e.keysets[verified.PublisherID][0] = verified
+		e.keysetJCS[verified.PublisherID][0] = canon
 		e.drainQuarantine()
 		return verified, nil
 	}
@@ -271,33 +302,64 @@ func (e *Engine) IngestKeyset(rawKeysetJSON []byte) (*keyset.Descriptor, error) 
 	if pubMap == nil || pubMap[desc.Sequence-1] == nil {
 		return nil, fmt.Errorf("oap/lifecycle: prerequisite keyset sequence %d missing for %s", desc.Sequence-1, desc.PublisherID)
 	}
-	// If this sequence was already overridden by a cold SLH-DSA recovery, ignore competing hot keyset.
-	if e.coldRecoveredSeq[desc.PublisherID][desc.Sequence] {
+	// If this sequence was already established via a cold SLH-DSA recovery, ignore competing hot keysets.
+	if _, isCold := e.coldRecovered[desc.PublisherID][desc.Sequence]; isCold {
 		return pubMap[desc.Sequence], nil
 	}
 	prev := pubMap[desc.Sequence-1]
+	if desc.PrevKeysetDigest != nil && *desc.PrevKeysetDigest != "" {
+		wantPrev, err := keyset.ComputeKeysetDigest(e.keysetJCS[desc.PublisherID][desc.Sequence-1])
+		if err != nil {
+			return nil, err
+		}
+		if *desc.PrevKeysetDigest != wantPrev {
+			// Attached to an evicted hot/cold predecessor fork; ignore cleanly.
+			if pubMap[desc.Sequence] != nil {
+				return pubMap[desc.Sequence], nil
+			}
+			return nil, fmt.Errorf("%w: prev_keyset_digest %s != %s", keyset.ErrInvalidRotation, *desc.PrevKeysetDigest, wantPrev)
+		}
+	}
 	if err := crypto.ValidatePolicyRotation(prev.Policy, desc.Policy); err != nil {
 		return nil, err
 	}
-	if err := keyset.VerifyRecordSignatures(&desc, "keyset", rawKeysetJSON); err != nil {
+	if err := keyset.VerifyRecordSignatures(&desc, "keyset", canon); err != nil {
 		return nil, err
 	}
 	pubMap[desc.Sequence] = &desc
+	e.keysetJCS[desc.PublisherID][desc.Sequence] = canon
 	e.drainQuarantine()
 	return &desc, nil
 }
 
-// IngestColdRecovery executes OAP Core v0.5 Section 8.2 Rule 1: validates a
-// rotate_keys event revealing the pre-committed offline slh-dsa-sha2-128s
-// public key from baseKeyset (sequence S), verifies the SLH-DSA signature on
-// the rotate_keys event, verifies the replacement keyset (sequence S+1) with
-// Strict No-Downgrade enforcement, evicts any compromised hot keysets >= S+1
-// along with events signed by them, and activates the recovered keyset.
+// IngestColdRecovery executes OAP Core v0.5/v0.6 Section 8.2 Rule 1 with
+// finalizedCheckpointSeq == 0.
 func (e *Engine) IngestColdRecovery(rawRotateEventJSON []byte, rawReplacementKeysetJSON []byte) (*keyset.Descriptor, error) {
+	return e.IngestColdRecoveryAtCheckpoint(rawRotateEventJSON, rawReplacementKeysetJSON, 0)
+}
+
+// IngestColdRecoveryAtCheckpoint executes OAP Core Section 8.2 Rule 1
+// (Mechanical Lowest-Base-Sequence Cold Recovery Precedence):
+//  1. Validates a rotate_keys event targeting base_keyset_sequence S (revealing
+//     the offline slh-dsa-sha2-128s public key pre-committed in keyset[S]).
+//  2. Verifies the SLH-DSA signature on rotate_keys and Strict No-Downgrade on
+//     replacement keyset S+1.
+//  3. If another distinct valid cold reveal already targeted the SAME base
+//     sequence S, flags publisher equivocation and breaks ties deterministically
+//     by earliest finalizedCheckpointSeq (non-zero lower wins) and then lowest
+//     ComputeKeysetDigest(replacement_keyset).
+//  4. Evicts all hot-rotated keysets >= S+1, all cold reveals rooted at S' > S,
+//     and all events signed under evicted keysets.
+func (e *Engine) IngestColdRecoveryAtCheckpoint(
+	rawRotateEventJSON []byte,
+	rawReplacementKeysetJSON []byte,
+	finalizedCheckpointSeq uint64,
+) (*keyset.Descriptor, error) {
 	if _, err := jcs.Canonicalize(rawRotateEventJSON); err != nil {
 		return nil, err
 	}
-	if _, err := jcs.Canonicalize(rawReplacementKeysetJSON); err != nil {
+	canonReplacement, err := jcs.Canonicalize(rawReplacementKeysetJSON)
+	if err != nil {
 		return nil, err
 	}
 	var rotEv Event
@@ -356,24 +418,63 @@ func (e *Engine) IngestColdRecovery(rawRotateEventJSON []byte, rawReplacementKey
 	}
 
 	var newKS keyset.Descriptor
-	if err := json.Unmarshal(rawReplacementKeysetJSON, &newKS); err != nil {
+	if err := json.Unmarshal(canonReplacement, &newKS); err != nil {
 		return nil, err
 	}
 	targetSeq := baseKS.Sequence + 1
 	if newKS.PublisherID != baseKS.PublisherID || newKS.Sequence != targetSeq || rotEv.NewKeysetSequence != targetSeq {
 		return nil, fmt.Errorf("%w: recovery keyset sequence must equal %d", ErrInvalidEvent, targetSeq)
 	}
+	if newKS.PrevKeysetDigest != nil && *newKS.PrevKeysetDigest != "" {
+		wantPrev, err := keyset.ComputeKeysetDigest(e.keysetJCS[baseKS.PublisherID][baseKS.Sequence])
+		if err != nil {
+			return nil, err
+		}
+		if *newKS.PrevKeysetDigest != wantPrev {
+			return nil, fmt.Errorf("%w: prev_keyset_digest %s != %s", keyset.ErrInvalidRotation, *newKS.PrevKeysetDigest, wantPrev)
+		}
+	}
 	if err := crypto.ValidatePolicyRotation(baseKS.Policy, newKS.Policy); err != nil {
 		return nil, err
 	}
-	if err := keyset.VerifyRecordSignatures(&newKS, "keyset", rawReplacementKeysetJSON); err != nil {
+	if err := keyset.VerifyRecordSignatures(&newKS, "keyset", canonReplacement); err != nil {
 		return nil, err
 	}
 
-	// Evict any compromised hot keysets at sequence >= targetSeq and purge events signed under them!
+	newDigest, err := keyset.ComputeKeysetDigest(canonReplacement)
+	if err != nil {
+		return nil, err
+	}
+
+	if e.coldRecovered[baseKS.PublisherID] == nil {
+		e.coldRecovered[baseKS.PublisherID] = make(map[uint64]coldRecoveryRecord)
+	}
+	if inc, alreadyCold := e.coldRecovered[baseKS.PublisherID][targetSeq]; alreadyCold {
+		if inc.keysetDigest == newDigest {
+			if inc.checkpointSeq == 0 && finalizedCheckpointSeq > 0 {
+				inc.checkpointSeq = finalizedCheckpointSeq
+				e.coldRecovered[baseKS.PublisherID][targetSeq] = inc
+			}
+			return pubMap[targetSeq], nil
+		}
+		// Competing distinct cold-recovery reveal at the SAME base_keyset_sequence S!
+		e.publisherEquivocated[baseKS.PublisherID] = true
+		if !coldRevealWins(finalizedCheckpointSeq, newDigest, inc.checkpointSeq, inc.keysetDigest) {
+			return pubMap[targetSeq], nil
+		}
+	}
+
+	// Evict all hot/cold keysets at sequence >= targetSeq (including any attacker
+	// cold reveals rooted at S' >= targetSeq) and purge events signed under them!
 	for seq := range pubMap {
 		if seq >= targetSeq {
 			delete(pubMap, seq)
+			delete(e.keysetJCS[baseKS.PublisherID], seq)
+		}
+	}
+	for seq := range e.coldRecovered[baseKS.PublisherID] {
+		if seq > targetSeq {
+			delete(e.coldRecovered[baseKS.PublisherID], seq)
 		}
 	}
 	for itemID, seqMap := range e.itemStreams {
@@ -399,12 +500,26 @@ func (e *Engine) IngestColdRecovery(rawRotateEventJSON []byte, rawReplacementKey
 	}
 
 	pubMap[targetSeq] = &newKS
-	if e.coldRecoveredSeq[baseKS.PublisherID] == nil {
-		e.coldRecoveredSeq[baseKS.PublisherID] = make(map[uint64]bool)
+	e.keysetJCS[baseKS.PublisherID][targetSeq] = canonReplacement
+	e.coldRecovered[baseKS.PublisherID][targetSeq] = coldRecoveryRecord{
+		keysetDigest:  newDigest,
+		checkpointSeq: finalizedCheckpointSeq,
 	}
-	e.coldRecoveredSeq[baseKS.PublisherID][targetSeq] = true
 	e.drainQuarantine()
 	return &newKS, nil
+}
+
+func coldRevealWins(candChk uint64, candDigest string, incChk uint64, incDigest string) bool {
+	if candChk != incChk {
+		if candChk > 0 && incChk == 0 {
+			return true
+		}
+		if candChk == 0 && incChk > 0 {
+			return false
+		}
+		return candChk < incChk
+	}
+	return candDigest < incDigest
 }
 
 // IngestEvent validates or quarantines a lifecycle event, resolving causal
@@ -454,6 +569,11 @@ func (e *Engine) tryApplyEvent(rawEventJSON []byte, checkpointSeq uint64) (appli
 
 	ev, err := VerifyEvent(rawEventJSON, ks)
 	if err != nil {
+		// If signature fails because a losing hot/cold keyset at KeysetSequence was
+		// superseded by a winning cold recovery, drop without poisoning the stream.
+		if _, isCold := e.coldRecovered[peek.PublisherID][peek.KeysetSequence]; isCold {
+			return false, false, nil
+		}
 		return false, false, err
 	}
 
@@ -470,14 +590,16 @@ func (e *Engine) tryApplyEvent(rawEventJSON []byte, checkpointSeq uint64) (appli
 			return false, false, fmt.Errorf("%w: cross-publisher hijack on %s", ErrInvalidEvent, ev.LogicalItemID)
 		}
 		if ev.PrevEventID == nil || *ev.PrevEventID != prevRec.ev.EventID {
-			// Could be attached to a losing equivocated fork; if sequence-1 exists with a different event_id, drop cleanly.
+			// Attached to a losing equivocated fork; drop cleanly.
 			return false, false, nil
 		}
 	}
 
+	ksDigest, _ := keyset.ComputeKeysetDigest(e.keysetJCS[ev.PublisherID][ev.KeysetSequence])
 	incoming := appliedEventRecord{
 		ev:            ev,
 		rawJSON:       append([]byte(nil), rawEventJSON...),
+		keysetDigest:  ksDigest,
 		tier:          tierForPolicy(ks.Policy, checkpointSeq),
 		checkpointSeq: checkpointSeq,
 	}
@@ -489,18 +611,15 @@ func (e *Engine) tryApplyEvent(rawEventJSON []byte, checkpointSeq uint64) (appli
 
 	if existing, exists := stream[ev.Sequence]; exists {
 		if existing.ev.EventID == ev.EventID {
-			// Upgrade checkpoint metadata if newly finalized
 			if existing.checkpointSeq == 0 && checkpointSeq > 0 {
 				incoming.tier = tierForPolicy(ks.Policy, checkpointSeq)
 				stream[ev.Sequence] = incoming
 			}
 			return false, false, nil
 		}
-		// Equivocation detected at identical (publisher_id, logical_item_id, sequence)!
 		e.equivocated[ev.LogicalItemID] = true
 		if winsEquivocationTieBreak(incoming, existing) {
 			stream[ev.Sequence] = incoming
-			// Invalidate any downstream tail built on the losing fork
 			for s := range stream {
 				if s > ev.Sequence {
 					delete(stream, s)
@@ -515,7 +634,7 @@ func (e *Engine) tryApplyEvent(rawEventJSON []byte, checkpointSeq uint64) (appli
 	return true, false, nil
 }
 
-// winsEquivocationTieBreak implements OAP Core v0.5 Section 8.2 Rule 3:
+// winsEquivocationTieBreak implements OAP Core Section 8.2 Rule 3:
 //  1. Higher verification tier (hybrid_pq/pq_native > pq_checkpointed > classical_verified)
 //  2. Earlier finalized checkpoint sequence (non-zero lower wins)
 //  3. Lexicographically lower event_id string
@@ -542,7 +661,6 @@ func (e *Engine) drainQuarantine() {
 		for _, q := range e.quarantine {
 			applied, stillQuarantined, err := e.tryApplyEvent(q.rawJSON, q.checkpointSeq)
 			if err != nil {
-				// Permanently invalid once dependencies arrived; drop from quarantine.
 				continue
 			}
 			if applied {
@@ -586,6 +704,9 @@ func (e *Engine) ResolveItem(logicalItemID string) (*ItemState, bool) {
 		rec := stream[s]
 		ev := rec.ev
 		state.PublisherID = ev.PublisherID
+		if e.publisherEquivocated[ev.PublisherID] {
+			state.EquivocationDetected = true
+		}
 		state.HeadEventID = ev.EventID
 		state.HeadSequence = ev.Sequence
 		state.HeadTier = rec.tier

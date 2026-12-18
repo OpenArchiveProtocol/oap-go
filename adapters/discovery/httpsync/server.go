@@ -175,6 +175,10 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	domain := strings.TrimSpace(q.Get("domain"))
 	pubPrefix := strings.TrimSpace(q.Get("publisher_prefix"))
+	if len(types) > 16 || len(domain) > 64 || len(pubPrefix) > 80 {
+		http.Error(w, "sync filter exceeds protocol bounds", http.StatusBadRequest)
+		return
+	}
 
 	rows, hasMore, err := s.store.ListSyncAfterFiltered(r.Context(), after, limit, sqlite.SyncFilter{
 		Types:           types,

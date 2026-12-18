@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 
 	"openarchiveprotocol.org/oap/adapters/bridges/nostrface"
@@ -25,6 +26,7 @@ import (
 	"openarchiveprotocol.org/oap/core/filetree"
 	"openarchiveprotocol.org/oap/core/jcs"
 	"openarchiveprotocol.org/oap/core/keyset"
+	"openarchiveprotocol.org/oap/core/lifecycle"
 	"openarchiveprotocol.org/oap/core/manifest"
 )
 
@@ -403,7 +405,17 @@ type rtFunc func(*http.Request) (*http.Response, error)
 
 func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestConformanceV06Draft3(t *testing.T) {
+type coldPrecedenceFixtureRotation struct {
+	ID                      string `json:"id"`
+	BaseSequence            uint64 `json:"base_sequence"`
+	NewSequence             uint64 `json:"new_sequence"`
+	ParentID                string `json:"parent_id"`
+	IsColdReveal            bool   `json:"is_cold_reveal"`
+	FinalizedCheckpointSeq  uint64 `json:"finalized_checkpoint_seq"`
+	ReplacementKeysetDigest string `json:"replacement_keyset_digest"`
+}
+
+func TestConformanceV06Draft4(t *testing.T) {
 	sr := specRoot(t)
 	raw, err := os.ReadFile(filepath.Join(sr, "drafts", "v0.6", "vectors.json"))
 	if err != nil {
@@ -459,6 +471,12 @@ func TestConformanceV06Draft3(t *testing.T) {
 			Candidates         []bitcoin.BatonResetCandidate `json:"candidates"`
 			ExpectedWinnerTxID *string                       `json:"expected_winner_txid"`
 		} `json:"baton_reset_tiebreak"`
+		ColdRecoveryPrecedence []struct {
+			Name                 string                          `json:"name"`
+			Rotations            []coldPrecedenceFixtureRotation `json:"rotations"`
+			ExpectedActiveChain  []string                        `json:"expected_active_chain"`
+			ExpectedEquivocation bool                            `json:"expected_equivocation"`
+		} `json:"cold_recovery_precedence"`
 		PieceLengths []struct {
 			SizeBytes  uint64 `json:"size_bytes"`
 			PieceBytes int    `json:"piece_bytes"`
@@ -610,8 +628,23 @@ func TestConformanceV06Draft3(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seq %d DecodeOpReturnV06: %v", step.Sequence, err)
 		}
-		if uint8(envDec.Mode) != step.ModeCode || envDec.CommitmentDigest != dN {
-			t.Fatalf("seq %d envelope field mismatch", step.Sequence)
+		if uint8(envDec.Mode) != step.ModeCode || envDec.ItemCount != step.ItemCount || envDec.CommitmentDigest != dN {
+			t.Fatalf("seq %d envelope field mismatch: got mode=%d count=%d", step.Sequence, envDec.Mode, envDec.ItemCount)
+		}
+		if step.Mode == "key_lifecycle" {
+			var ksMeta struct {
+				Sequence uint64 `json:"sequence"`
+			}
+			if err := json.Unmarshal(step.Keyset, &ksMeta); err != nil {
+				t.Fatalf("seq %d unmarshal keyset: %v", step.Sequence, err)
+			}
+			wantCount := uint32(0xffffffff)
+			if ksMeta.Sequence < 0xffffffff {
+				wantCount = uint32(ksMeta.Sequence)
+			}
+			if step.ItemCount != wantCount {
+				t.Fatalf("seq %d key_lifecycle item_count = %d, want %d", step.Sequence, step.ItemCount, wantCount)
+			}
 		}
 		reenc, err := bitcoin.EncodeOpReturnV06(*envDec)
 		if err != nil || !bytes.Equal(reenc, envRaw) {
@@ -654,6 +687,233 @@ func TestConformanceV06Draft3(t *testing.T) {
 			}
 		} else if !ok || winner != *tb.ExpectedWinnerTxID {
 			t.Fatalf("baton_reset_tiebreak %q: got (%s, %v), want %s", tb.Name, winner, ok, *tb.ExpectedWinnerTxID)
+		}
+	}
+
+	// 7. Mechanical cold-recovery precedence vectors against real cryptographic lifecycle.Engine
+	for _, cr := range suite.ColdRecoveryPrecedence {
+		verifyColdRecoveryPrecedenceVector(t, cr.Name, cr.Rotations, cr.ExpectedActiveChain, cr.ExpectedEquivocation)
+	}
+}
+
+func verifyColdRecoveryPrecedenceVector(
+	t *testing.T,
+	name string,
+	rotations []coldPrecedenceFixtureRotation,
+	expectedChain []string,
+	expectedEquiv bool,
+) {
+	t.Helper()
+	type ksNode struct {
+		seq        uint64
+		ksJCS      []byte
+		ksDigest   string
+		pubHex     string
+		recPub     []byte
+		recPriv    []byte
+		rotEvJCS   []byte
+		isCold     bool
+		chkSeq     uint64
+		parentID   string
+	}
+
+	genEdPub, genEdPriv, err := crypto.GenerateKeyPair(crypto.SigEd25519, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genRecPub, genRecPriv, err := crypto.GenerateKeyPair(crypto.SigSLHDSASHA2_128s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b3Hex, s3Hex, err := crypto.ComputeRecoveryCommitments(genRecPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genJCS, err := keyset.SignGenesis(&keyset.Descriptor{
+		Policy:    crypto.PolicyClassicalWitness,
+		CreatedAt: 1797600000,
+		Keys: []keyset.KeyEntry{
+			{KeyID: "k0", Alg: crypto.SigEd25519, Usage: []string{"sign_keyset", "sign_manifest", "sign_event"}, PubKey: hex.EncodeToString(genEdPub)},
+		},
+		NextRecoveryCommitments: &keyset.RecoveryCommitments{
+			Alg:     crypto.SigSLHDSASHA2_128s,
+			BLAKE3:  b3Hex,
+			SHA3256: s3Hex,
+		},
+	}, keyset.KeySigner{KeyID: "k0", Alg: crypto.SigEd25519, PrivKey: genEdPriv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	genDesc, err := keyset.VerifyGenesis(genJCS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genDigest, _ := keyset.ComputeKeysetDigest(genJCS)
+
+	nodes := map[string]*ksNode{
+		"genesis": {
+			seq:      0,
+			ksJCS:    genJCS,
+			ksDigest: genDigest,
+			pubHex:   hex.EncodeToString(genEdPub),
+			recPub:   genRecPub,
+			recPriv:  genRecPriv,
+		},
+	}
+	pubKeyToID := map[string]string{
+		hex.EncodeToString(genEdPub): "genesis",
+	}
+
+	// Group sibling rotations sharing ParentID in topological parent-first order so
+	// real replacement keyset digests preserve exact fixture digest ordering.
+	remaining := append([]coldPrecedenceFixtureRotation(nil), rotations...)
+	createdCounter := int64(1)
+	for len(remaining) > 0 {
+		var readyParent string
+		for _, r := range remaining {
+			if nodes[r.ParentID] != nil {
+				readyParent = r.ParentID
+				break
+			}
+		}
+		if readyParent == "" {
+			t.Fatalf("%s: unresolvable parent_id in fixture rotations", name)
+		}
+		var group, rest []coldPrecedenceFixtureRotation
+		for _, r := range remaining {
+			if r.ParentID == readyParent {
+				group = append(group, r)
+			} else {
+				rest = append(rest, r)
+			}
+		}
+		remaining = rest
+		parent := nodes[readyParent]
+
+		cands := make([]*ksNode, len(group))
+		for i := range group {
+			edPub, edPriv, _ := crypto.GenerateKeyPair(crypto.SigEd25519, nil)
+			recPub, recPriv, _ := crypto.GenerateKeyPair(crypto.SigSLHDSASHA2_128s, nil)
+			rb3, rs3, _ := crypto.ComputeRecoveryCommitments(recPub)
+			prevD := parent.ksDigest
+			ksJCS, err := keyset.SignRotation(parent.ksJCS, &keyset.Descriptor{
+				PrevKeysetDigest: &prevD,
+				Policy:           crypto.PolicyClassicalWitness,
+				CreatedAt:        1797600100 + createdCounter,
+				Keys: []keyset.KeyEntry{
+					{KeyID: "k0", Alg: crypto.SigEd25519, Usage: []string{"sign_keyset", "sign_manifest", "sign_event"}, PubKey: hex.EncodeToString(edPub)},
+				},
+				NextRecoveryCommitments: &keyset.RecoveryCommitments{
+					Alg:     crypto.SigSLHDSASHA2_128s,
+					BLAKE3:  rb3,
+					SHA3256: rs3,
+				},
+			}, keyset.KeySigner{KeyID: "k0", Alg: crypto.SigEd25519, PrivKey: edPriv})
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest, _ := keyset.ComputeKeysetDigest(ksJCS)
+			cands[i] = &ksNode{
+				seq:      parent.seq + 1,
+				ksJCS:    ksJCS,
+				ksDigest: digest,
+				pubHex:   hex.EncodeToString(edPub),
+				recPub:   recPub,
+				recPriv:  recPriv,
+				parentID: readyParent,
+			}
+			createdCounter++
+		}
+		sort.Slice(cands, func(i, j int) bool { return cands[i].ksDigest < cands[j].ksDigest })
+		sort.Slice(group, func(i, j int) bool { return group[i].ReplacementKeysetDigest < group[j].ReplacementKeysetDigest })
+		for i, rot := range group {
+			if rot.NewSequence != rot.BaseSequence+1 || rot.BaseSequence != parent.seq {
+				t.Fatalf("%s: invalid sequence numbers on %s", name, rot.ID)
+			}
+			n := cands[i]
+			n.isCold = rot.IsColdReveal
+			n.chkSeq = rot.FinalizedCheckpointSeq
+			if rot.IsColdReveal {
+				rotEv, err := lifecycle.SignEvent(&lifecycle.Event{
+					PublisherID:            genDesc.PublisherID,
+					KeysetSequence:         parent.seq,
+					Sequence:               0,
+					EventKind:              lifecycle.EventRotateKeys,
+					NewKeysetSequence:      n.seq,
+					RevealedRecoveryPubKey: hex.EncodeToString(parent.recPub),
+					CreatedAt:              1797600500 + createdCounter,
+				}, manifest.Signer{KeyID: "cold-slh", Alg: crypto.SigSLHDSASHA2_128s, PrivKey: parent.recPriv})
+				if err != nil {
+					t.Fatal(err)
+				}
+				n.rotEvJCS = rotEv
+				createdCounter++
+			}
+			nodes[rot.ID] = n
+			pubKeyToID[n.pubHex] = rot.ID
+		}
+	}
+
+	reversed := make([]coldPrecedenceFixtureRotation, len(rotations))
+	for i := range rotations {
+		reversed[i] = rotations[len(rotations)-1-i]
+	}
+
+	for orderIdx, order := range [][]coldPrecedenceFixtureRotation{rotations, reversed} {
+		eng := lifecycle.NewEngine(64)
+		if _, err := eng.IngestKeyset(genJCS); err != nil {
+			t.Fatal(err)
+		}
+		pending := append([]coldPrecedenceFixtureRotation(nil), order...)
+		for len(pending) > 0 {
+			progressed := false
+			var nextPending []coldPrecedenceFixtureRotation
+			for _, r := range pending {
+				n := nodes[r.ID]
+				activeParent, ok := eng.ActiveKeyset(genDesc.PublisherID, r.BaseSequence)
+				if !ok {
+					nextPending = append(nextPending, r)
+					continue
+				}
+				if pubKeyToID[activeParent.Keys[0].PubKey] != r.ParentID {
+					// Parent branch was evicted by a lower-base-sequence cold reveal.
+					continue
+				}
+				if n.isCold {
+					if _, err := eng.IngestColdRecoveryAtCheckpoint(n.rotEvJCS, n.ksJCS, n.chkSeq); err != nil {
+						t.Fatalf("%s (order %d) IngestColdRecoveryAtCheckpoint(%s): %v", name, orderIdx, r.ID, err)
+					}
+				} else {
+					if _, err := eng.IngestKeyset(n.ksJCS); err != nil {
+						t.Fatalf("%s (order %d) IngestKeyset(%s): %v", name, orderIdx, r.ID, err)
+					}
+				}
+				progressed = true
+			}
+			pending = nextPending
+			if !progressed {
+				break
+			}
+		}
+
+		var gotChain []string
+		for seq := uint64(0); ; seq++ {
+			ks, ok := eng.ActiveKeyset(genDesc.PublisherID, seq)
+			if !ok {
+				break
+			}
+			gotChain = append(gotChain, pubKeyToID[ks.Keys[0].PubKey])
+		}
+		if len(gotChain) != len(expectedChain) {
+			t.Fatalf("%s (order %d): chain = %v, want %v", name, orderIdx, gotChain, expectedChain)
+		}
+		for i := range expectedChain {
+			if gotChain[i] != expectedChain[i] {
+				t.Fatalf("%s (order %d): chain[%d] = %s, want %s", name, orderIdx, i, gotChain[i], expectedChain[i])
+			}
+		}
+		if eng.IsPublisherEquivocated(genDesc.PublisherID) != expectedEquiv {
+			t.Fatalf("%s (order %d): equivocated = %v, want %v", name, orderIdx, eng.IsPublisherEquivocated(genDesc.PublisherID), expectedEquiv)
 		}
 	}
 }
@@ -752,5 +1012,20 @@ func TestCatalogFederationSelectiveSyncAndProvenance(t *testing.T) {
 	prov, err := follower.ListPeerProvenance(ctx, manifestLib)
 	if err != nil || len(prov) != 1 || prov[0].SourcePeerOrigin != peerOrigin || prov[0].SourceNodeID != pubLib {
 		t.Fatalf("unexpected local peer provenance: %+v (err=%v)", prov, err)
+	}
+
+	// Verify /sync selective filter caps return HTTP 400 Bad Request.
+	badQueries := []string{
+		"types=t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11,t12,t13,t14,t15,t16,t17",
+		"domain=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"publisher_prefix=oap-pub:blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01",
+	}
+	for _, q := range badQueries {
+		req := httptest.NewRequest(http.MethodGet, "/.well-known/open-archive/v0.5/sync?"+q, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("query %q: got HTTP %d, want 400", q, rec.Code)
+		}
 	}
 }

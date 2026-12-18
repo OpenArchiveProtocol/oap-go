@@ -8,7 +8,7 @@ Build the OAP command-line tool to publish files and folders, serve and fetch cr
 
 ## Quick start
 
-The module `openarchiveprotocol.org/oap` targets **v0.6-draft.3** with v0.5 signed records. Use Go 1.26.10 or later. For the conformance suite, place the spec checkout alongside this one at `../spec`.
+The module `openarchiveprotocol.org/oap` targets **v0.6-draft.4** with v0.5 signed records. Use Go 1.26.10 or later. For the conformance suite, place the spec checkout alongside this one at `../spec`.
 
 ```sh
 go test -count=1 ./...
