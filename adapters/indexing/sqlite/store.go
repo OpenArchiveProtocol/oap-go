@@ -25,7 +25,17 @@ import (
 var (
 	ErrMissingPrerequisite = errors.New("oap/sqlite: prerequisite keyset or detached tree not yet stored")
 	ErrUnsupportedType     = errors.New("oap/sqlite: unsupported OAP core object type")
+	ErrTargetNotFound      = errors.New("oap/sqlite: target manifest or item not found in catalog")
 )
+
+// LocalRoot maps a verified content_id ("oap:blob:..." or "oap:tree:...") to a
+// local file or directory path registered by `oap publish` for `oap serve`.
+type LocalRoot struct {
+	ContentID  string
+	Kind       string // "blob" | "tree"
+	SourcePath string
+	UpdatedAt  int64
+}
 
 // SyncRow represents one topologically ordered entry in the NDJSON sync stream.
 type SyncRow struct {
@@ -125,6 +135,13 @@ CREATE TABLE IF NOT EXISTS oap_baton_tips (
 	sequence      INTEGER NOT NULL,
 	commitment    TEXT NOT NULL,
 	updated_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oap_local_roots (
+	content_id  TEXT PRIMARY KEY,
+	kind        TEXT NOT NULL,
+	source_path TEXT NOT NULL,
+	updated_at  INTEGER NOT NULL
 );
 `
 

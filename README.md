@@ -2,7 +2,7 @@
 
 # Go reference implementation
 
-Build the OAP command-line tool to identify files, inspect signed Nostr events, sync a catalog and test checkpoint recovery locally.
+Build the OAP command-line tool to publish files and folders, serve and fetch cryptographically verified artifacts, inspect signed Nostr events, sync a catalog, and test checkpoint recovery locally.
 
 [CLI](cmd/oap) · [Core](core) · [Adapters](adapters) · [Conformance tests](conformance_test.go) · [MIT license](LICENSE)
 
@@ -14,7 +14,29 @@ The module `openarchiveprotocol.org/oap` targets **v0.6-draft.3** with v0.5 sign
 go test -count=1 ./...
 go build -o bin/oap ./cmd/oap
 ./bin/oap version
+```
+
+### Publish, serve, and fetch a folder in 3 commands
+
+`oap publish` generates a `0600` hybrid post-quantum signing key (`publisher.key.json` with a pre-committed cold `slh-dsa-sha2-128s` recovery key) if absent, hashes a file (`oap:blob:...`) or directory (`oap:tree:...`), signs and ingests the topological catalog records (`keyset` -> optional detached `tree` -> `manifest` -> `publish` or chained `new_version` `event` -> `location`), optionally emits a Canonical Packing v1.1 hybrid `.torrent` (`--torrent-out`), and registers the local bytes for range-resumable serving on `oap serve`.
+
+```sh
+# 1. Publish a folder (or single file) into catalog.sqlite
+./bin/oap publish ./core --db catalog.sqlite --item oap-item:archive:oap-core
+
+# 2. Serve catalog delta-sync (/.well-known/open-archive/v0.6/*) + /files/<content_id>
+./bin/oap serve --db catalog.sqlite --listen 127.0.0.1:8420
+
+# 3. In another terminal (or machine), fetch and verify every file + Merkle root
+./bin/oap fetch --peer http://127.0.0.1:8420 -o ./restored-core oap-item:archive:oap-core
+```
+
+To generate a publisher keyfile explicitly ahead of time (choosing `hybrid_required`, `pq_only`, or `classical_witness`) or compute standalone content IDs:
+
+```sh
+./bin/oap keygen --key publisher.key.json --policy hybrid_required
 ./bin/oap blob README.md sha256
+./bin/oap tree ./core
 ```
 
 To exercise all four anchor modes, key rotation and recovery after a simulated reorganization, run the [recovery test](adapters/recovery/engine/engine_test.go).
@@ -41,10 +63,11 @@ go test -v ./adapters/recovery/engine -run TestAutonomousCatalogRecovery
 - `adapters/distribution/btcanonical` — `oap.bt-canonical@1.1` single-pass Canonical Packing Standard v1.1 6-key hybrid BitTorrent v1+v2 builder (`btih`, `btmh`, BEP-52 16 KiB `btmh_pieces_root`, indexed `.pad/<n>-<len>`, unified exact `uint64` piece-length ladder, and `PackCheckpointCBOR`).
 - `adapters/distribution/httpsdist` — `oap.https@1.0` HTTPS mirror validation, SSRF/downgrade redirect protection, `Accept-Encoding: identity` enforcement, and RFC 9110 strong-ETag `If-Range` resumable downloads (`206` / `200` / `416`).
 - `adapters/distribution/ipfsdist` — `oap.ipfs@1.0` canonical lowercase base32 CIDv1 (`0x55` raw / `0x70` dag-pb, SHA2-256), lossless CIDv0 -> CIDv1 conversion, pin expiration enforcement, and single-root CARv1 checkpoint archives (`raw` `<= 256 KiB` or `unixfs-v1-2025` chunked DAG-PB, forbidding `dag-cbor` `0x71`).
-- `adapters/discovery/httpsync` — `oap.http-sync@0.6` & `@0.5` capability negotiation (`/.well-known/open-archive/v0.6/node` with safe `404`/`410`-only fallback to `v0.5`), scoped `(origin, namespace, version, types)` cursors, NDJSON delta-sync, and optional bounded RFC 8878 `Content-Encoding: zstd` checkpoint transfer.
+- `adapters/discovery/httpsync` — `oap.http-sync@0.6` & `@0.5` capability negotiation (`/.well-known/open-archive/v0.6/node` with safe `404`/`410`-only fallback to `v0.5`), scoped `(origin, namespace, version, types)` cursors, NDJSON delta-sync, optional bounded RFC 8878 `Content-Encoding: zstd` checkpoint transfer, and `/files/<content_id>` range-resumable (`ETag` + `206 Partial Content`) local artifact serving.
+- `adapters/workflow` — End-to-end publisher key generation (`GenerateKeyFile`, `LoadOrCreateKeyFile`), topological file/directory publication (`Publish` with automatic `new_version` chaining, detached-tree thresholding, and optional Canonical Packing v1.1 `.torrent` output), and cryptographically verified remote/offline retrieval (`Fetch`).
 - `adapters/bridges/nostrface` — `oap.nostrface@0.1` & `oap.nostr@1.0` zero-download NIP-35 `kind:2003` migration adapter (`MigrateEvents` classifying legacy events into `imported`, `unresolved_hashes`, and `quarantined` while embedding verbatim BIP-340-signed NIP-01 events for independent offline verification).
-- `adapters/indexing/sqlite` — Pure-Go SQLite (`modernc.org/sqlite`) topological verified object store, monotonic NDJSON delta-sync log, keyset rotation verifier, checkpoint store, and full cryptographic catalog auditor (`ReverifyAll`).
-- `cmd/oap` — Reference `oap` CLI (`import nostrface`, `checkpoint create`, `anchor`, `recover`, `verify`, `version`, `blob`, `tree`, `decode-opreturn`, `bridge-kind2003`, `ingest`, `serve`, `sync`).
+- `adapters/indexing/sqlite` — Pure-Go SQLite (`modernc.org/sqlite`) topological verified object store, monotonic NDJSON delta-sync log, keyset rotation verifier, checkpoint store, local artifact root registry, and full cryptographic catalog auditor (`ReverifyAll`).
+- `cmd/oap` — Reference `oap` CLI (`keygen`, `publish`, `serve`, `fetch`, `sync`, `verify`, `import nostrface`, `checkpoint create`, `anchor`, `recover`, `version`, `blob`, `tree`, `decode-opreturn`, `bridge-kind2003`, `ingest`).
 
 ## Local recovery walkthrough
 

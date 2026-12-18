@@ -46,7 +46,8 @@ type ServerConfig struct {
 	DisableV06       bool     // Test hook to simulate legacy v0.5-only peers
 }
 
-// Server exposes both /.well-known/open-archive/v0.6/* and v0.5/*.
+// Server exposes both /.well-known/open-archive/v0.6/* and v0.5/* plus
+// /files/<content_id> byte-serving for locally published blobs and trees.
 type Server struct {
 	cfg   ServerConfig
 	store *sqlite.Store
@@ -77,6 +78,7 @@ func NewServer(cfg ServerConfig, store *sqlite.Store) *Server {
 	if !cfg.DisableV06 {
 		s.mountVersion(WellKnownPrefixV06, "0.6")
 	}
+	s.mux.HandleFunc("/files/", s.handleFiles)
 	return s
 }
 

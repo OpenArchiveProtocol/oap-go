@@ -56,6 +56,15 @@ func main() {
 	case "version":
 		fmt.Printf("oap %s (spec v0.6-draft.3 / oap.core@0.5)\n", version)
 
+	case "keygen":
+		cmdKeygen()
+
+	case "publish":
+		cmdPublish()
+
+	case "fetch":
+		cmdFetch()
+
 	case "blob":
 		cmdBlob()
 
@@ -700,7 +709,7 @@ func cmdServe() {
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	fmt.Fprintf(os.Stderr, "oap http-sync listening on %s (%s & %s)\n",
+	fmt.Fprintf(os.Stderr, "oap http-sync + /files/ listening on %s (%s & %s)\n",
 		*listenAddr, httpsync.WellKnownPrefixV06, httpsync.WellKnownPrefixV05)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fatalf("serve: %v", err)
@@ -937,6 +946,7 @@ func computeDeltaRecordsSincePrev(
 
 func writeJSON(v any) {
 	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
 }
@@ -944,18 +954,21 @@ func writeJSON(v any) {
 func usage() {
 	fmt.Fprintln(os.Stderr, `Usage:
   oap version
+  oap keygen [--key publisher.key.json] [--policy hybrid_required|pq_only|classical_witness] [--db oap.sqlite] [--force]
+  oap publish [--db oap.sqlite] [--key publisher.key.json] [--origin http://127.0.0.1:8420] [--item oap-item:archive:<slug>] [--title <str>] [--torrent-out <file.torrent>] <file-or-dir>
+  oap serve [--db oap.sqlite] [--listen 127.0.0.1:8420] [--namespace oap-ns:local]
+  oap fetch [--peer http://127.0.0.1:8420] [--db cache.sqlite] [-o <dest>] [--allow-http] <manifest_id | content_id | logical_item_id>
+  oap sync [--db oap.sqlite] --peer <origin>
+  oap verify [--db oap.sqlite]
   oap import nostrface [--db oap.sqlite] <events.json|events.ndjson>
   oap checkpoint create [--db oap.sqlite] [--key oap-authority.key.json] [--mode auto|full|incremental] [--out-dir oap-bundles]
   oap anchor --network regtest [--db oap.sqlite] [--chain oap-regtest-chain.json] [--seq N]
   oap recover --genesis <txid> [--network regtest] [--chain oap-regtest-chain.json] [--bundles oap-bundles] [--db oap-recovered.sqlite]
-  oap verify [--db oap.sqlite]
   oap blob <file> [blake3|sha256|sha3-256]
   oap tree <directory> [blake3|sha256|sha3-256]
   oap decode-opreturn <56..80-byte-hex>
   oap bridge-kind2003 <event.json>
-  oap ingest [--db oap.sqlite] <record.json>
-  oap serve [--db oap.sqlite] [--listen 127.0.0.1:8420] [--namespace oap-ns:local]
-  oap sync [--db oap.sqlite] --peer <origin>`)
+  oap ingest [--db oap.sqlite] <record.json>`)
 }
 
 func fatalf(format string, args ...any) {
