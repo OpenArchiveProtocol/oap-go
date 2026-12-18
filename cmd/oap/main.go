@@ -31,7 +31,7 @@ import (
 	"openarchiveprotocol.org/oap/core/manifest"
 )
 
-const version = "0.6.0-draft.2"
+const version = "0.6.0-draft.3"
 
 // authorityKeyFile persists a local hybrid post-quantum checkpoint authority's
 // signing keys and cold SLH-DSA recovery key for CLI workflows.
@@ -54,7 +54,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version":
-		fmt.Printf("oap %s (spec v0.6-draft.2 / oap.core@0.5)\n", version)
+		fmt.Printf("oap %s (spec v0.6-draft.3 / oap.core@0.5)\n", version)
 
 	case "blob":
 		cmdBlob()

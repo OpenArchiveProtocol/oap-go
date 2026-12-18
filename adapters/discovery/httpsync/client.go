@@ -45,10 +45,11 @@ type SyncEnvelope struct {
 // Client pulls and cryptographically verifies OAP records and checkpoints from
 // remote HTTP sync peers, negotiating v0.6 first with safe 404/410 fallback to v0.5.
 type Client struct {
-	HTTPClient      *http.Client
-	BatchLimit      int
-	MaxBundleBytes  int // Default 64 MiB
-	RequestZstd     bool
+	HTTPClient     *http.Client
+	BatchLimit     int
+	MaxBundleBytes int // Default 64 MiB
+	RequestZstd    bool
+	Filter         sqlite.SyncFilter // Optional selective federation subscription filter
 }
 
 func (c *Client) hc() *http.Client {
@@ -114,12 +115,23 @@ func (c *Client) fetchNodeAtPrefix(ctx context.Context, origin string, prefix st
 // ScopedCursorKey builds a cursor persistence key scoped to origin, catalog
 // namespace, negotiated spec version, and filter types (oap.http-sync@0.6 §2).
 func ScopedCursorKey(origin, namespace, specVersion, filterTypes string) string {
-	return fmt.Sprintf("%s|ns=%s|ver=%s|types=%s", strings.TrimRight(origin, "/"), namespace, specVersion, filterTypes)
+	return ScopedFederationCursorKey(origin, namespace, specVersion, filterTypes, "", "")
+}
+
+// ScopedFederationCursorKey scopes a follower's monotonic sync cursor to
+// (origin, catalog_namespace, spec_version, types, domain, publisher_prefix).
+func ScopedFederationCursorKey(origin, namespace, specVersion, filterTypes, domain, publisherPrefix string) string {
+	base := fmt.Sprintf("%s|ns=%s|ver=%s|types=%s", strings.TrimRight(origin, "/"), namespace, specVersion, filterTypes)
+	if domain != "" || publisherPrefix != "" {
+		return fmt.Sprintf("%s|domain=%s|pub=%s", base, domain, publisherPrefix)
+	}
+	return base
 }
 
 // SyncAll negotiates v0.6 (or v0.5 on 404/410), scopes the persisted cursor to
-// (origin, namespace, version), and pulls all pending NDJSON delta-sync batches,
-// cryptographically verifying every record before advancing the cursor.
+// (origin, namespace, version, filters), pulls all pending NDJSON delta-sync
+// batches, cryptographically verifies every record before advancing the cursor,
+// and records local peer provenance outside the signed JCS bytes.
 func (c *Client) SyncAll(ctx context.Context, peerOrigin string, destStore *sqlite.Store) (syncedRecords int, finalCursor int64, err error) {
 	limit := c.BatchLimit
 	if limit <= 0 {
@@ -131,7 +143,8 @@ func (c *Client) SyncAll(ctx context.Context, peerOrigin string, destStore *sqli
 	if err != nil {
 		return 0, 0, err
 	}
-	scopeKey := ScopedCursorKey(origin, caps.CatalogNamespace, caps.SpecVersion, "")
+	typesJoined := strings.Join(c.Filter.Types, ",")
+	scopeKey := ScopedFederationCursorKey(origin, caps.CatalogNamespace, caps.SpecVersion, typesJoined, c.Filter.Domain, c.Filter.PublisherPrefix)
 
 	cursor, err := destStore.GetPeerCursor(ctx, scopeKey)
 	if err != nil {
@@ -139,7 +152,19 @@ func (c *Client) SyncAll(ctx context.Context, peerOrigin string, destStore *sqli
 	}
 
 	for {
-		u := fmt.Sprintf("%s%ssync?after=%d&limit=%d", origin, caps.NegotiatedPrefix, cursor, limit)
+		params := url.Values{}
+		params.Set("after", strconv.FormatInt(cursor, 10))
+		params.Set("limit", strconv.Itoa(limit))
+		if typesJoined != "" {
+			params.Set("types", typesJoined)
+		}
+		if c.Filter.Domain != "" {
+			params.Set("domain", c.Filter.Domain)
+		}
+		if c.Filter.PublisherPrefix != "" {
+			params.Set("publisher_prefix", c.Filter.PublisherPrefix)
+		}
+		u := fmt.Sprintf("%s%ssync?%s", origin, caps.NegotiatedPrefix, params.Encode())
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return syncedRecords, cursor, err
@@ -173,9 +198,14 @@ func (c *Client) SyncAll(ctx context.Context, peerOrigin string, destStore *sqli
 				_ = resp.Body.Close()
 				return syncedRecords, cursor, fmt.Errorf("httpsync: invalid cursor %q", env.Cursor)
 			}
-			if _, _, err := destStore.IngestVerifiedRecord(ctx, env.Record); err != nil {
+			objID, _, err := destStore.IngestVerifiedRecord(ctx, env.Record)
+			if err != nil {
 				_ = resp.Body.Close()
 				return syncedRecords, cursor, fmt.Errorf("httpsync: record at cursor %d failed verification: %w", lineCursor, err)
+			}
+			if err := destStore.RecordPeerProvenance(ctx, objID, origin, caps.NodeID, env.ReceivedAt); err != nil {
+				_ = resp.Body.Close()
+				return syncedRecords, cursor, err
 			}
 			cursor = lineCursor
 			if err := destStore.SetPeerCursor(ctx, scopeKey, cursor); err != nil {

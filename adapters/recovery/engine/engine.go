@@ -178,6 +178,7 @@ type Config struct {
 	Mirrors                  []BundleMirror
 	MaxIncrementalSpan       int  // Defaults to 11 when <= 0
 	AllowVerifiedBatonResets bool // Accept BatonResetClaim only if signed by unbroken authority keyset lineage
+	MinResetConfirmations    int  // Confirmation finality required for baton_reset (defaults to 6 on non-regtest, 1 on regtest when <= 0)
 }
 
 // Report summarizes a completed autonomous catalog recovery run.
@@ -253,6 +254,20 @@ func Recover(ctx context.Context, cfg Config, destStore *sqlite.Store) (*Report,
 		return nil, ErrProtocolVersion
 	}
 
+	minResetConfs := cfg.MinResetConfirmations
+	if minResetConfs <= 0 {
+		netName := strings.ToLower(strings.TrimSpace(cfg.Chain.Network))
+		if netName == "" || netName == "regtest" {
+			minResetConfs = 1
+		} else {
+			minResetConfs = bitcoin.DefaultResetFinalityConfirmations
+		}
+	}
+	chainTipHeight := 0
+	if len(cfg.Chain.Blocks) > 0 {
+		chainTipHeight = cfg.Chain.Blocks[len(cfg.Chain.Blocks)-1].Height
+	}
+
 	if cfg.AllowVerifiedBatonResets && len(lineage.ResetClaims) > 0 {
 		// Seed genesis keyset lineage from Seq 0 so reset claims must prove unbroken authority continuity.
 		genRaw, gerr := fetchVerifiedBTIH(0, lineage.Steps[0].Anchor.BTIHLocatorHex())
@@ -262,27 +277,71 @@ func Recover(ctx context.Context, cfg Config, destStore *sqlite.Store) (*Report,
 				authorityID = genBundle.Header.AuthorityID
 				knownKeysets = ksMap
 				for {
-					extended := false
-					curTipSeq := lineage.Steps[len(lineage.Steps)-1].Anchor.Sequence
+					curTipStep := lineage.Steps[len(lineage.Steps)-1]
+					curTipSeq := curTipStep.Anchor.Sequence
+					type evaluatedClaim struct {
+						cand   bitcoin.BatonResetCandidate
+						nextKS map[uint64][]byte
+					}
+					var evaluated []evaluatedClaim
+					byTxID := map[string]map[uint64][]byte{}
+
 					for _, claim := range lineage.ResetClaims {
 						if approvedResets[claim.TxID] || claim.Anchor.Sequence != curTipSeq+1 || !claim.Anchor.HasBTIHLocator {
+							continue
+						}
+						confs := chainTipHeight - claim.BlockHeight + 1
+						if confs < minResetConfs {
 							continue
 						}
 						claimRaw, cerr := fetchVerifiedBTIH(claim.Anchor.Sequence, claim.Anchor.BTIHLocatorHex())
 						if cerr != nil {
 							continue
 						}
-						_, nextKS, verr := checkpoint.DecodeAndVerifyBundleV06(claimRaw, authorityID, knownKeysets)
-						if verr == nil {
-							approvedResets[claim.TxID] = true
-							knownKeysets = nextKS
-							extended = true
-							break
+						claimBundle, nextKS, verr := checkpoint.DecodeAndVerifyBundleV06(claimRaw, authorityID, knownKeysets)
+						if verr != nil {
+							continue
 						}
+						if claimBundle.Header.Sequence != claim.Anchor.Sequence ||
+							claimBundle.Header.NamespaceTagHex != claim.Anchor.NamespaceHex() {
+							continue
+						}
+						usedCold := false
+						for seqKey, ksRaw := range nextKS {
+							if seqKey == 0 {
+								continue
+							}
+							if _, already := knownKeysets[seqKey]; already {
+								continue
+							}
+							if prevRaw, ok := nextKS[seqKey-1]; ok && keyset.IsColdRecoveryRotation(prevRaw, ksRaw) {
+								usedCold = true
+								break
+							}
+						}
+						cand := bitcoin.BatonResetCandidate{
+							TxID:            claim.TxID,
+							BlockHeight:     claim.BlockHeight,
+							TxIndex:         claim.TxIndex,
+							Confirmations:   confs,
+							AuthorityValid:  true,
+							CommitmentValid: strings.EqualFold(claimBundle.Header.CommitmentDigestBLAKE3, claim.Anchor.CommitmentDigestHex()),
+							ColdRecovery:    usedCold,
+						}
+						evaluated = append(evaluated, evaluatedClaim{cand: cand, nextKS: nextKS})
+						byTxID[claim.TxID] = nextKS
 					}
-					if !extended {
+
+					cands := make([]bitcoin.BatonResetCandidate, len(evaluated))
+					for i, ev := range evaluated {
+						cands[i] = ev.cand
+					}
+					winnerTxID, ok := bitcoin.SelectWinningBatonReset(cands, minResetConfs)
+					if !ok {
 						break
 					}
+					approvedResets[winnerTxID] = true
+					knownKeysets = byTxID[winnerTxID]
 					lineage, err = cfg.Chain.TraceLineage(cfg.GenesisTxID, approvedResets)
 					if err != nil {
 						return nil, err

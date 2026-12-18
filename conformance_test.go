@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,9 +13,11 @@ import (
 	"testing"
 
 	"openarchiveprotocol.org/oap/adapters/bridges/nostrface"
+	"openarchiveprotocol.org/oap/adapters/discovery/httpsync"
 	"openarchiveprotocol.org/oap/adapters/distribution/btcanonical"
 	"openarchiveprotocol.org/oap/adapters/distribution/httpsdist"
 	"openarchiveprotocol.org/oap/adapters/distribution/ipfsdist"
+	"openarchiveprotocol.org/oap/adapters/indexing/sqlite"
 	"openarchiveprotocol.org/oap/adapters/recovery/bitcoin"
 	"openarchiveprotocol.org/oap/core/cbor"
 	"openarchiveprotocol.org/oap/core/checkpoint"
@@ -22,6 +25,7 @@ import (
 	"openarchiveprotocol.org/oap/core/filetree"
 	"openarchiveprotocol.org/oap/core/jcs"
 	"openarchiveprotocol.org/oap/core/keyset"
+	"openarchiveprotocol.org/oap/core/manifest"
 )
 
 func specRoot(t *testing.T) string {
@@ -77,6 +81,10 @@ func TestConformance01JCSAndCBOR(t *testing.T) {
 			Name      string `json:"name"`
 			InputJSON string `json:"input_json"`
 		} `json:"negative"`
+		CBORNegative []struct {
+			Name    string `json:"name"`
+			CBORHex string `json:"cbor_hex"`
+		} `json:"cbor_negative"`
 	}
 	if err := json.Unmarshal(raw, &suite); err != nil {
 		t.Fatal(err)
@@ -105,18 +113,31 @@ func TestConformance01JCSAndCBOR(t *testing.T) {
 				t.Fatalf("%s: cbor.FromJSON: %v", p.Name, err)
 			}
 			if hex.EncodeToString(cb) != p.ExpectedDetCBORHex {
-				t.Fatalf("%s: CBOR hex mismatch", p.Name)
+				t.Fatalf("%s: CBOR hex mismatch:\n got: %x\nwant: %s", p.Name, cb, p.ExpectedDetCBORHex)
 			}
 			restored, err := cbor.ToCanonicalJCS(cb)
 			if err != nil || string(restored) != p.ExpectedJCS {
-				t.Fatalf("%s: CBOR -> JCS roundtrip failed", p.Name)
+				t.Fatalf("%s: CBOR -> JCS roundtrip failed (err=%v, restored=%s)", p.Name, err, restored)
 			}
 		}
 	}
 
 	for _, n := range suite.Negative {
 		if _, err := jcs.Canonicalize([]byte(n.InputJSON)); err == nil {
-			t.Fatalf("%s: expected error for %s", n.Name, n.InputJSON)
+			t.Fatalf("%s: expected JCS error for %s", n.Name, n.InputJSON)
+		}
+		if _, err := cbor.FromJSON([]byte(n.InputJSON)); err == nil {
+			t.Fatalf("%s: expected cbor.FromJSON error for %s", n.Name, n.InputJSON)
+		}
+	}
+
+	for _, cn := range suite.CBORNegative {
+		rawCBOR, err := hex.DecodeString(cn.CBORHex)
+		if err != nil {
+			t.Fatalf("%s: bad fixture hex: %v", cn.Name, err)
+		}
+		if _, err := cbor.ToCanonicalJCS(rawCBOR); err == nil {
+			t.Fatalf("%s: expected cbor.ToCanonicalJCS rejection for %s", cn.Name, cn.CBORHex)
 		}
 	}
 }
@@ -128,7 +149,8 @@ func TestConformance02PackingV11(t *testing.T) {
 		t.Fatal(err)
 	}
 	var suite struct {
-		Vectors []struct {
+		NegativePaths []string `json:"negative_paths"`
+		Vectors       []struct {
 			Name                string           `json:"name"`
 			ExpectedOAPBlake3ID string           `json:"expected_oap_blake3_id"`
 			ExpectedOAPSHA256ID string           `json:"expected_oap_sha256_id"`
@@ -169,6 +191,32 @@ func TestConformance02PackingV11(t *testing.T) {
 			}
 		}
 	}
+
+	for _, badPath := range suite.NegativePaths {
+		if err := filetree.ValidateRelativePath(badPath); err == nil {
+			t.Fatalf("expected ValidateRelativePath rejection for %q", badPath)
+		}
+	}
+
+	// Verify root-escaping symlink rejection in WalkDirectory.
+	outer := t.TempDir()
+	outsideFile := filepath.Join(outer, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(outer, "pkg")
+	if err := os.MkdirAll(rootDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "ok.txt"), []byte("ok"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(rootDir, "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := filetree.WalkDirectory(rootDir, crypto.HashBLAKE3); !errors.Is(err, filetree.ErrSymlinkEscapes) {
+		t.Fatalf("expected ErrSymlinkEscapes on root-escaping symlink, got %v", err)
+	}
 }
 
 func TestConformance03CryptoKeysets(t *testing.T) {
@@ -187,6 +235,12 @@ func TestConformance03CryptoKeysets(t *testing.T) {
 			RotateEventSigningHex string `json:"rotate_event_signing_hex"`
 			SLHDSASignatureHex    string `json:"slh_dsa_signature_hex"`
 		} `json:"cold_recovery_verification"`
+		NegativeCases []struct {
+			Name         string `json:"name"`
+			Kind         string `json:"kind"`
+			ErrorClass   string `json:"error_class"`
+			RawKeysetJCS string `json:"raw_keyset_jcs"`
+		} `json:"negative_cases"`
 	}
 	if err := json.Unmarshal(raw, &suite); err != nil {
 		t.Fatal(err)
@@ -208,6 +262,29 @@ func TestConformance03CryptoKeysets(t *testing.T) {
 	slhSig, _ := hex.DecodeString(suite.ColdRecovery.SLHDSASignatureHex)
 	if err := crypto.Verify(crypto.SigSLHDSASHA2_128s, recPub, rotMsg, slhSig); err != nil {
 		t.Fatalf("SLH-DSA-SHA2-128s cold recovery signature verification failed: %v", err)
+	}
+
+	for _, nc := range suite.NegativeCases {
+		switch nc.Kind {
+		case "genesis":
+			if _, err := keyset.VerifyGenesis([]byte(nc.RawKeysetJCS)); err == nil {
+				t.Fatalf("%s: expected VerifyGenesis failure", nc.Name)
+			}
+		case "rotation_from_golden_genesis":
+			if _, err := keyset.VerifyRotation([]byte(suite.SignedGenesisKeysetJCS), []byte(nc.RawKeysetJCS)); err == nil {
+				t.Fatalf("%s: expected VerifyRotation failure", nc.Name)
+			}
+		default:
+			t.Fatalf("unknown negative case kind %q", nc.Kind)
+		}
+	}
+
+	// Also verify unsigned classical_witness synthesis rejects reserved fn-dsa-512.
+	_, synthBytes, err := keyset.SynthesizeClassicalWitnessID(crypto.SigFNDSA512, bytes.Repeat([]byte{0xaa}, 32))
+	if err == nil {
+		if _, verr := keyset.VerifyGenesis(synthBytes); !errors.Is(verr, crypto.ErrAlgorithmReservedInV05) {
+			t.Fatalf("expected ErrAlgorithmReservedInV05 on classical_witness fn-dsa-512 genesis, got %v", verr)
+		}
 	}
 }
 
@@ -326,7 +403,7 @@ type rtFunc func(*http.Request) (*http.Response, error)
 
 func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestConformanceV06Draft2(t *testing.T) {
+func TestConformanceV06Draft3(t *testing.T) {
 	sr := specRoot(t)
 	raw, err := os.ReadFile(filepath.Join(sr, "drafts", "v0.6", "vectors.json"))
 	if err != nil {
@@ -376,6 +453,12 @@ func TestConformanceV06Draft2(t *testing.T) {
 			Hex      string `json:"hex"`
 			Expected string `json:"expected"`
 		} `json:"envelopes"`
+		BatonResetTiebreak []struct {
+			Name               string                        `json:"name"`
+			MinConfirmations   int                           `json:"min_confirmations"`
+			Candidates         []bitcoin.BatonResetCandidate `json:"candidates"`
+			ExpectedWinnerTxID *string                       `json:"expected_winner_txid"`
+		} `json:"baton_reset_tiebreak"`
 		PieceLengths []struct {
 			SizeBytes  uint64 `json:"size_bytes"`
 			PieceBytes int    `json:"piece_bytes"`
@@ -430,6 +513,9 @@ func TestConformanceV06Draft2(t *testing.T) {
 	cpCBOR, err := hex.DecodeString(suite.CheckpointPack.CBORHex)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := cbor.ToCanonicalJCS(cpCBOR); err != nil {
+		t.Fatalf("checkpoint_pack CBOR is not strict Core Deterministic CBOR: %v", err)
 	}
 	pack, err := btcanonical.PackCheckpointCBOR(cpCBOR)
 	if err != nil {
@@ -557,5 +643,114 @@ func TestConformanceV06Draft2(t *testing.T) {
 				t.Fatalf("envelope %q: got btih=%v err=%v, want %s", ev.Name, dec, derr, ev.Expected)
 			}
 		}
+	}
+
+	// 6. Deterministic baton_reset collision tie-breaking vectors
+	for _, tb := range suite.BatonResetTiebreak {
+		winner, ok := bitcoin.SelectWinningBatonReset(tb.Candidates, tb.MinConfirmations)
+		if tb.ExpectedWinnerTxID == nil {
+			if ok {
+				t.Fatalf("baton_reset_tiebreak %q: expected no winner, got %s", tb.Name, winner)
+			}
+		} else if !ok || winner != *tb.ExpectedWinnerTxID {
+			t.Fatalf("baton_reset_tiebreak %q: got (%s, %v), want %s", tb.Name, winner, ok, *tb.ExpectedWinnerTxID)
+		}
+	}
+}
+
+func TestCatalogFederationSelectiveSyncAndProvenance(t *testing.T) {
+	ctx := context.Background()
+	leaderStore, err := sqlite.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leaderStore.Close()
+
+	// Create two distinct publishers (one library domain, one ai-models domain).
+	mkPublisher := func(domainKey, itemSlug string) (pubID string, manifestID string) {
+		edPub, edPriv, err := crypto.GenerateKeyPair(crypto.SigEd25519, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ksJCS, err := keyset.SignGenesis(&keyset.Descriptor{
+			Policy:    crypto.PolicyClassicalWitness,
+			CreatedAt: 1797500000,
+			Keys: []keyset.KeyEntry{
+				{KeyID: "k0", Alg: crypto.SigEd25519, Usage: []string{"sign_keyset", "sign_manifest"}, PubKey: hex.EncodeToString(edPub)},
+			},
+		}, keyset.KeySigner{KeyID: "k0", Alg: crypto.SigEd25519, PrivKey: edPriv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pid, _, err := leaderStore.IngestVerifiedRecord(ctx, ksJCS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobSum, _ := crypto.Hash(crypto.HashBLAKE3, []byte(itemSlug))
+		mJCS, err := manifest.SignManifest(&manifest.Manifest{
+			PublisherID:    pid,
+			KeysetSequence: 0,
+			LogicalItemID:  "oap-item:" + domainKey + ":" + itemSlug,
+			CreatedAt:      1797500010,
+			Content: manifest.ContentSection{
+				ID:        "oap:blob:blake3:" + hex.EncodeToString(blobSum[:]),
+				Kind:      "blob",
+				HashAlg:   crypto.HashBLAKE3,
+				TotalSize: uint64(len(itemSlug)),
+				FileCount: 1,
+			},
+			Metadata: manifest.MetadataSection{
+				Title:      itemSlug,
+				Extensions: map[string]any{"oap." + domainKey: map[string]any{"tag": itemSlug}},
+			},
+		}, manifest.Signer{KeyID: "k0", Alg: crypto.SigEd25519, PrivKey: edPriv})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mid, _, err := leaderStore.IngestVerifiedRecord(ctx, mJCS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pid, mid
+	}
+
+	pubLib, manifestLib := mkPublisher("library", "principia-1687")
+	_, _ = mkPublisher("ai-models", "qwen4-35b-gguf")
+
+	handler := httpsync.NewServer(httpsync.ServerConfig{
+		NodeID:           pubLib,
+		CatalogNamespace: "oap-ns:alexandria.lib",
+	}, leaderStore)
+	peerOrigin := "http://federation-peer.local"
+
+	follower, err := sqlite.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer follower.Close()
+
+	client := &httpsync.Client{
+		HTTPClient: &http.Client{
+			Transport: rtFunc(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				return rec.Result(), nil
+			}),
+		},
+		Filter: sqlite.SyncFilter{
+			Domain:          "library",
+			PublisherPrefix: pubLib[:24],
+		},
+	}
+	synced, _, err := client.SyncAll(ctx, peerOrigin, follower)
+	if err != nil {
+		t.Fatalf("selective SyncAll failed: %v", err)
+	}
+	if synced != 2 { // keyset + manifest for library publisher only
+		t.Fatalf("expected 2 selectively synced records, got %d", synced)
+	}
+	prov, err := follower.ListPeerProvenance(ctx, manifestLib)
+	if err != nil || len(prov) != 1 || prov[0].SourcePeerOrigin != peerOrigin || prov[0].SourceNodeID != pubLib {
+		t.Fatalf("unexpected local peer provenance: %+v (err=%v)", prov, err)
 	}
 }

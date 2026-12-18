@@ -1,6 +1,6 @@
 // Package jcs implements strict integer-only RFC 8785 JSON Canonicalization
-// Scheme (JCS) serialization, duplicate-key rejection, and OAP v0.5
-// domain-separated signing preimage construction.
+// Scheme (JCS) serialization, duplicate-key rejection, IEEE-754 safe integer
+// bounds enforcement, and OAP v0.5 domain-separated signing preimage construction.
 package jcs
 
 import (
@@ -14,16 +14,25 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	// MinSafeInt is -(2^53 - 1), the minimum exact IEEE-754 integer permitted in OAP core records.
+	MinSafeInt int64 = -9007199254740991
+	// MaxSafeInt is 2^53 - 1, the maximum exact IEEE-754 integer permitted in OAP core records.
+	MaxSafeInt int64 = 9007199254740991
+	// MaxSafeUint is 2^53 - 1 as uint64.
+	MaxSafeUint uint64 = 9007199254740991
+)
+
 var (
-	ErrInvalidUTF8      = errors.New("jcs: input is not valid UTF-8")
-	ErrTrailingData     = errors.New("jcs: unexpected trailing data after JSON value")
-	ErrUnexpectedEOF    = errors.New("jcs: unexpected end of JSON input")
-	ErrFloatForbidden   = errors.New("jcs: floating-point numbers are forbidden in OAP v0.5")
-	ErrIntegerOverflow  = errors.New("jcs: integer exceeds 64-bit bounds")
-	ErrDuplicateKey     = errors.New("jcs: duplicate object key")
-	ErrLoneSurrogate    = errors.New("jcs: unpaired UTF-16 surrogate in JSON string")
-	ErrExpectedObject   = errors.New("jcs: top-level JSON value must be an object")
-	ErrEmptyRecordType  = errors.New("jcs: empty OAP record type")
+	ErrInvalidUTF8     = errors.New("jcs: input is not valid UTF-8")
+	ErrTrailingData    = errors.New("jcs: unexpected trailing data after JSON value")
+	ErrUnexpectedEOF   = errors.New("jcs: unexpected end of JSON input")
+	ErrFloatForbidden  = errors.New("jcs: floating-point numbers are forbidden in OAP v0.5")
+	ErrIntegerOverflow = errors.New("jcs: integer exceeds IEEE-754 safe bounds [-(2^53-1), 2^53-1]")
+	ErrDuplicateKey    = errors.New("jcs: duplicate object key")
+	ErrLoneSurrogate   = errors.New("jcs: unpaired UTF-16 surrogate in JSON string")
+	ErrExpectedObject  = errors.New("jcs: top-level JSON value must be an object")
+	ErrEmptyRecordType = errors.New("jcs: empty OAP record type")
 )
 
 type valueKind uint8
@@ -56,8 +65,9 @@ type Member struct {
 }
 
 // Canonicalize parses rawJSON under OAP's strict profile (valid UTF-8, no
-// duplicate keys at any object depth, no floating-point numbers, no lone
-// UTF-16 surrogates) and emits deterministic RFC 8785 JCS UTF-8 bytes.
+// duplicate keys at any object depth, no floating-point numbers, integers
+// strictly within [-(2^53-1), 2^53-1], no lone UTF-16 surrogates) and emits
+// deterministic RFC 8785 JCS UTF-8 bytes.
 func Canonicalize(rawJSON []byte) ([]byte, error) {
 	v, err := Parse(rawJSON)
 	if err != nil {
@@ -325,13 +335,13 @@ func (p *parser) parseNumber() (Value, error) {
 	}
 	if neg {
 		iv, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
+		if err != nil || iv < MinSafeInt {
 			return Value{}, fmt.Errorf("%w: %s", ErrIntegerOverflow, raw)
 		}
 		return Value{kind: kindInt, intVal: iv}, nil
 	}
 	uv, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil {
+	if err != nil || uv > MaxSafeUint {
 		return Value{}, fmt.Errorf("%w: %s", ErrIntegerOverflow, raw)
 	}
 	return Value{kind: kindUint, uintVal: uv}, nil

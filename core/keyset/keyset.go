@@ -187,9 +187,9 @@ func signKeysetDescriptor(cp *Descriptor, signers ...KeySigner) ([]byte, error) 
 }
 
 // VerifyGenesis validates a Genesis Keyset (sequence == 0) JSON payload:
-// strict JCS compliance, publisher_id derivation, and signature policy
-// satisfaction (or deterministic hash identity for unsigned bridged
-// classical_witness genesis keysets at created_at == 0).
+// strict JCS compliance, key algorithm hygiene, publisher_id derivation, and
+// signature policy satisfaction (or deterministic hash identity for unsigned
+// bridged classical_witness genesis keysets at created_at == 0).
 func VerifyGenesis(rawKeysetJSON []byte) (*Descriptor, error) {
 	if _, err := jcs.Canonicalize(rawKeysetJSON); err != nil {
 		return nil, err
@@ -201,6 +201,9 @@ func VerifyGenesis(rawKeysetJSON []byte) (*Descriptor, error) {
 	if desc.OAPVersion != "0.5" || desc.Type != "keyset" || desc.Sequence != 0 || len(desc.Keys) == 0 {
 		return nil, fmt.Errorf("%w: expected v0.5 genesis keyset (sequence 0)", ErrInvalidKeyset)
 	}
+	if err := validateKeyEntries(desc.Keys); err != nil {
+		return nil, err
+	}
 	wantPubID, err := ComputeGenesisPublisherID(rawKeysetJSON)
 	if err != nil {
 		return nil, err
@@ -209,11 +212,6 @@ func VerifyGenesis(rawKeysetJSON []byte) (*Descriptor, error) {
 		return nil, fmt.Errorf("%w: got %s, want %s", ErrPublisherIDMismatch, desc.PublisherID, wantPubID)
 	}
 	if desc.Policy == crypto.PolicyClassicalWitness && desc.CreatedAt == 0 && len(desc.Signatures) == 0 {
-		for _, k := range desc.Keys {
-			if _, err := decodeLowerHex(k.PubKey); err != nil {
-				return nil, err
-			}
-		}
 		return &desc, nil
 	}
 	if err := VerifyRecordSignatures(&desc, "keyset", rawKeysetJSON); err != nil {
@@ -227,47 +225,59 @@ func VerifyGenesis(rawKeysetJSON []byte) (*Descriptor, error) {
 // prev_keyset_digest matching, Strict No-Downgrade, and authorization by either
 // prev's active keys or prev.NextRecoveryCommitments (cold SLH-DSA recovery).
 func VerifyRotation(prevKSJSON []byte, nextKSJSON []byte) (*Descriptor, error) {
+	desc, _, err := verifyRotationWithTier(prevKSJSON, nextKSJSON)
+	return desc, err
+}
+
+// IsColdRecoveryRotation reports whether nextKSJSON is a valid rotation of
+// prevKSJSON authorized specifically by the pre-committed cold slh-dsa-sha2-128s
+// recovery key (rather than prev's active hot keyset).
+func IsColdRecoveryRotation(prevKSJSON []byte, nextKSJSON []byte) bool {
+	_, cold, err := verifyRotationWithTier(prevKSJSON, nextKSJSON)
+	return err == nil && cold
+}
+
+func verifyRotationWithTier(prevKSJSON []byte, nextKSJSON []byte) (*Descriptor, bool, error) {
 	if _, err := jcs.Canonicalize(nextKSJSON); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var prev, next Descriptor
 	if err := json.Unmarshal(prevKSJSON, &prev); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := json.Unmarshal(nextKSJSON, &next); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if next.OAPVersion != "0.5" || next.Type != "keyset" || len(next.Keys) == 0 {
-		return nil, ErrInvalidKeyset
+		return nil, false, ErrInvalidKeyset
+	}
+	if err := validateKeyEntries(next.Keys); err != nil {
+		return nil, false, err
 	}
 	if next.PublisherID != prev.PublisherID || next.Sequence != prev.Sequence+1 {
-		return nil, fmt.Errorf("%w: got (%s, seq %d), want (%s, seq %d)",
+		return nil, false, fmt.Errorf("%w: got (%s, seq %d), want (%s, seq %d)",
 			ErrInvalidRotation, next.PublisherID, next.Sequence, prev.PublisherID, prev.Sequence+1)
 	}
 	if next.PrevKeysetDigest != nil && *next.PrevKeysetDigest != "" {
 		wantPrevDigest, err := ComputeKeysetDigest(prevKSJSON)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if *next.PrevKeysetDigest != wantPrevDigest {
-			return nil, fmt.Errorf("%w: prev_keyset_digest %s != %s", ErrInvalidRotation, *next.PrevKeysetDigest, wantPrevDigest)
+			return nil, false, fmt.Errorf("%w: prev_keyset_digest %s != %s", ErrInvalidRotation, *next.PrevKeysetDigest, wantPrevDigest)
 		}
 	}
 	if err := crypto.ValidatePolicyRotation(prev.Policy, next.Policy); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrPolicyDowngrade, err)
+		return nil, false, fmt.Errorf("%w: %v", ErrPolicyDowngrade, err)
 	}
 
-	// Path 1: Authorized by predecessor's active keyset satisfying prev.Policy.
-	if err := VerifyRecordSignatures(&prev, "keyset", nextKSJSON); err == nil {
-		return &next, nil
-	}
-
-	// Path 2: Emergency cold recovery via revealed SLH-DSA key committed in prev.NextRecoveryCommitments.
+	// Path 1: Emergency cold recovery via revealed SLH-DSA key committed in prev.NextRecoveryCommitments
+	// (checked first so cold recovery rotations are accurately tagged even if co-signed).
 	if prev.NextRecoveryCommitments != nil {
 		rec := prev.NextRecoveryCommitments
 		sigIn, err := jcs.SigningInput("keyset", nextKSJSON)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		nextKeyByID := make(map[string]KeyEntry, len(next.Keys))
 		for _, k := range next.Keys {
@@ -293,12 +303,41 @@ func VerifyRotation(prevKSJSON []byte, nextKSJSON []byte) (*Descriptor, error) {
 				continue
 			}
 			if err := crypto.Verify(s.Alg, pubBytes, sigIn, sigBytes); err == nil {
-				return &next, nil
+				return &next, true, nil
 			}
 		}
 	}
 
-	return nil, ErrInvalidRotation
+	// Path 2: Authorized by predecessor's active keyset satisfying prev.Policy.
+	if err := VerifyRecordSignatures(&prev, "keyset", nextKSJSON); err == nil {
+		return &next, false, nil
+	}
+
+	return nil, false, ErrInvalidRotation
+}
+
+func validateKeyEntries(keys []KeyEntry) error {
+	seenIDs := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if k.KeyID == "" {
+			return ErrInvalidKeyset
+		}
+		if _, dup := seenIDs[k.KeyID]; dup {
+			return fmt.Errorf("%w: duplicate key_id %q", ErrInvalidKeyset, k.KeyID)
+		}
+		seenIDs[k.KeyID] = struct{}{}
+		switch k.Alg {
+		case crypto.SigEd25519, crypto.SigMLDSA65, crypto.SigSLHDSASHA2_128s, crypto.SigSecp256k1Schnorr:
+		case crypto.SigFNDSA512:
+			return crypto.ErrAlgorithmReservedInV05
+		default:
+			return fmt.Errorf("%w: %q", crypto.ErrUnsupportedSigAlg, k.Alg)
+		}
+		if _, err := decodeLowerHex(k.PubKey); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // VerifyRecordSignatures checks that rawRecordJSON carries valid signatures from

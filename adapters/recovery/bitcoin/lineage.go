@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 )
 
@@ -14,6 +15,11 @@ var (
 	ErrGenesisNotFound = errors.New("oap/bitcoin: trusted genesis transaction not found on chain")
 	ErrReorgDepth      = errors.New("oap/bitcoin: invalid reorganization target height")
 )
+
+// DefaultResetFinalityConfirmations is the mandatory confirmation finality
+// threshold (6 blocks) before a Flags Bit 3 baton_reset claim becomes eligible
+// on mainnet/testnet (oap.bitcoin-opreturn@0.6 §4.2).
+const DefaultResetFinalityConfirmations = 6
 
 // ChainTx models a Bitcoin transaction carrying an OP_RETURN at vout[0] and an
 // optional spendable baton UTXO at vout[1] (>= 546 sats).
@@ -136,6 +142,7 @@ func (c *RegtestChain) ReorgToHeight(keepHeight int) error {
 type LineageStep struct {
 	BlockHeight int
 	BlockHash   string
+	TxIndex     int
 	TxID        string
 	Status      BatonStatus
 	Anchor      Anchor
@@ -149,6 +156,55 @@ type LineageReport struct {
 	Steps          []LineageStep
 	RejectedSpoofs []string
 	ResetClaims    []LineageStep
+}
+
+// BatonResetCandidate describes one competing Flags Bit 3 (baton_reset) claim
+// evaluated under oap.bitcoin-opreturn@0.6 Section 4.2 deterministic tie-breaking.
+type BatonResetCandidate struct {
+	TxID            string `json:"txid"`
+	BlockHeight     int    `json:"block_height"`
+	TxIndex         int    `json:"tx_index"`
+	Confirmations   int    `json:"confirmations"`
+	AuthorityValid  bool   `json:"authority_valid"`
+	CommitmentValid bool   `json:"commitment_valid"`
+	ColdRecovery    bool   `json:"cold_recovery"`
+}
+
+// SelectWinningBatonReset resolves competing Flags Bit 3 (baton_reset) claims at
+// the same (lineage, sequence) deterministically per oap.bitcoin-opreturn@0.6 §4.2:
+//  1. Require AuthorityValid, CommitmentValid, and Confirmations >= minConfirmations.
+//  2. Prefer a reset signed under an authority keyset rotated via the pre-committed
+//     cold slh-dsa-sha2-128s recovery key over any superseded hot keyset reset.
+//  3. At equal authority precedence, choose the lowest confirmed BlockHeight,
+//     then lowest TxIndex within the block (falling back to lexicographic TxID).
+func SelectWinningBatonReset(candidates []BatonResetCandidate, minConfirmations int) (winnerTxID string, ok bool) {
+	var eligible []BatonResetCandidate
+	for _, cand := range candidates {
+		if !cand.AuthorityValid || !cand.CommitmentValid {
+			continue
+		}
+		if cand.Confirmations < minConfirmations {
+			continue
+		}
+		eligible = append(eligible, cand)
+	}
+	if len(eligible) == 0 {
+		return "", false
+	}
+	sort.Slice(eligible, func(i, j int) bool {
+		a, b := eligible[i], eligible[j]
+		if a.ColdRecovery != b.ColdRecovery {
+			return a.ColdRecovery
+		}
+		if a.BlockHeight != b.BlockHeight {
+			return a.BlockHeight < b.BlockHeight
+		}
+		if a.TxIndex != b.TxIndex {
+			return a.TxIndex < b.TxIndex
+		}
+		return a.TxID < b.TxID
+	})
+	return eligible[0].TxID, true
 }
 
 // TraceLineage scans blocks in order starting from trustedGenesisTxID, tracking
@@ -168,7 +224,7 @@ func (c *RegtestChain) TraceLineage(trustedGenesisTxID string, allowApprovedRese
 	prevHadSpendableBaton := false
 
 	for _, blk := range c.Blocks {
-		for _, tx := range blk.Txs {
+		for txIdx, tx := range blk.Txs {
 			rawPayload, err := hex.DecodeString(tx.OpReturnHex)
 			if err != nil {
 				continue
@@ -191,6 +247,7 @@ func (c *RegtestChain) TraceLineage(trustedGenesisTxID string, allowApprovedRese
 				rep.Steps = append(rep.Steps, LineageStep{
 					BlockHeight: blk.Height,
 					BlockHash:   blk.BlockHash,
+					TxIndex:     txIdx,
 					TxID:        tx.TxID,
 					Status:      BatonGenesis,
 					Anchor:      *anchor,
@@ -222,6 +279,7 @@ func (c *RegtestChain) TraceLineage(trustedGenesisTxID string, allowApprovedRese
 				rep.Steps = append(rep.Steps, LineageStep{
 					BlockHeight: blk.Height,
 					BlockHash:   blk.BlockHash,
+					TxIndex:     txIdx,
 					TxID:        tx.TxID,
 					Status:      BatonVerified,
 					Anchor:      *anchor,
@@ -230,6 +288,7 @@ func (c *RegtestChain) TraceLineage(trustedGenesisTxID string, allowApprovedRese
 				step := LineageStep{
 					BlockHeight: blk.Height,
 					BlockHash:   blk.BlockHash,
+					TxIndex:     txIdx,
 					TxID:        tx.TxID,
 					Status:      BatonResetClaim,
 					Anchor:      *anchor,

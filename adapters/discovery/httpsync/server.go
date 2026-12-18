@@ -171,8 +171,14 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	domain := strings.TrimSpace(q.Get("domain"))
+	pubPrefix := strings.TrimSpace(q.Get("publisher_prefix"))
 
-	rows, hasMore, err := s.store.ListSyncAfter(r.Context(), after, limit, types)
+	rows, hasMore, err := s.store.ListSyncAfterFiltered(r.Context(), after, limit, sqlite.SyncFilter{
+		Types:           types,
+		Domain:          domain,
+		PublisherPrefix: pubPrefix,
+	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

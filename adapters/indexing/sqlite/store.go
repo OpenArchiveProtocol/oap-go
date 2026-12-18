@@ -1,6 +1,7 @@
 // Package sqlite provides the pure-Go SQLite storage adapter (modernc.org/sqlite)
-// for OAP Core objects, topological NDJSON delta-sync cursors, v0.5/v0.6 catalog
-// checkpoints, and Bitcoin OP_RETURN UTXO baton tips.
+// for OAP Core objects, topological NDJSON delta-sync cursors, selective catalog
+// federation filters, local peer provenance, v0.5/v0.6 catalog checkpoints, and
+// Bitcoin OP_RETURN UTXO baton tips.
 package sqlite
 
 import (
@@ -33,6 +34,24 @@ type SyncRow struct {
 	ObjectType string
 	ReceivedAt int64
 	JCSBytes   []byte
+}
+
+// SyncFilter parameterizes selective catalog federation queries on GET /sync
+// (oap.http-sync@0.6 §5), preserving topological prerequisites (keysets and
+// detached trees) ahead of matching manifests, events, and locations.
+type SyncFilter struct {
+	Types           []string
+	Domain          string
+	PublisherPrefix string
+}
+
+// PeerProvenance captures local originating-peer provenance for a synced record
+// without altering the publisher's signed JCS bytes (oap.http-sync@0.6 §5.4).
+type PeerProvenance struct {
+	ObjectID         string
+	SourcePeerOrigin string
+	SourceNodeID     string
+	ReceivedAt       int64
 }
 
 // CheckpointRow represents a persisted full or incremental checkpoint.
@@ -90,6 +109,14 @@ CREATE TABLE IF NOT EXISTS oap_peer_cursors (
 	peer_url    TEXT PRIMARY KEY,
 	last_cursor INTEGER NOT NULL,
 	updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oap_peer_provenance (
+	object_id          TEXT NOT NULL REFERENCES oap_objects(object_id),
+	source_peer_origin TEXT NOT NULL,
+	source_node_id     TEXT NOT NULL DEFAULT '',
+	received_at        INTEGER NOT NULL,
+	PRIMARY KEY (object_id, source_peer_origin)
 );
 
 CREATE TABLE IF NOT EXISTS oap_baton_tips (
@@ -466,8 +493,16 @@ func (s *Store) LatestCursor(ctx context.Context) (int64, error) {
 }
 
 // ListSyncAfter fetches up to limit records strictly after afterCursor in
-// topological ingestion order, plus hasMore if additional records remain.
+// topological ingestion order, optionally filtered by object types.
 func (s *Store) ListSyncAfter(ctx context.Context, afterCursor int64, limit int, filterTypes []string) ([]SyncRow, bool, error) {
+	return s.ListSyncAfterFiltered(ctx, afterCursor, limit, SyncFilter{Types: filterTypes})
+}
+
+// ListSyncAfterFiltered fetches up to limit records strictly after afterCursor
+// in topological ingestion order, supporting selective federation filters
+// (types, domain, publisher_prefix) while preserving prerequisite keyset and
+// detached tree records ahead of dependent manifests, events, and locations.
+func (s *Store) ListSyncAfterFiltered(ctx context.Context, afterCursor int64, limit int, filter SyncFilter) ([]SyncRow, bool, error) {
 	if limit <= 0 {
 		limit = 500
 	}
@@ -475,48 +510,236 @@ func (s *Store) ListSyncAfter(ctx context.Context, afterCursor int64, limit int,
 		limit = 5000
 	}
 
-	query := `
-		SELECT l.cursor, l.object_id, l.object_type, l.received_at, o.jcs_json
+	pubPrefix := strings.TrimSpace(filter.PublisherPrefix)
+	domain := strings.TrimSpace(filter.Domain)
+	if pubPrefix == "" && domain == "" {
+		query := `
+			SELECT l.cursor, l.object_id, l.object_type, l.received_at, o.jcs_json
+			FROM oap_sync_log l
+			JOIN oap_objects o ON o.object_id = l.object_id
+			WHERE l.cursor > ?
+		`
+		args := []any{afterCursor}
+		if len(filter.Types) > 0 {
+			placeholders := make([]string, len(filter.Types))
+			for i, ft := range filter.Types {
+				placeholders[i] = "?"
+				args = append(args, strings.TrimSpace(ft))
+			}
+			query += ` AND l.object_type IN (` + strings.Join(placeholders, ",") + `)`
+		}
+		query += ` ORDER BY l.cursor ASC LIMIT ?`
+		args = append(args, limit+1)
+
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, false, err
+		}
+		defer rows.Close()
+
+		var out []SyncRow
+		for rows.Next() {
+			var r SyncRow
+			if err := rows.Scan(&r.Cursor, &r.ObjectID, &r.ObjectType, &r.ReceivedAt, &r.JCSBytes); err != nil {
+				return nil, false, err
+			}
+			out = append(out, r)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, false, err
+		}
+		hasMore := false
+		if len(out) > limit {
+			hasMore = true
+			out = out[:limit]
+		}
+		return out, hasMore, nil
+	}
+
+	// Selective federation path: precompute matching manifests, publishers, and
+	// detached tree object IDs so prerequisite keysets and detached trees are
+	// emitted at their natural topological cursors ahead of dependent records.
+	allowedTypes := map[string]bool{}
+	for _, ft := range filter.Types {
+		if trimmed := strings.TrimSpace(ft); trimmed != "" {
+			allowedTypes[trimmed] = true
+		}
+	}
+
+	matchingPubs := map[string]bool{}
+	matchingManifests := map[string]bool{}
+	matchingContents := map[string]bool{}
+	matchingTrees := map[string]bool{}
+
+	mRows, err := s.db.QueryContext(ctx, `
+		SELECT object_id, publisher_id, content_id, jcs_json
+		FROM oap_objects WHERE object_type = 'manifest'
+	`)
+	if err != nil {
+		return nil, false, err
+	}
+	for mRows.Next() {
+		var oid, pubID, cid string
+		var raw []byte
+		if err := mRows.Scan(&oid, &pubID, &cid, &raw); err != nil {
+			_ = mRows.Close()
+			return nil, false, err
+		}
+		if pubPrefix != "" && !strings.HasPrefix(pubID, pubPrefix) {
+			continue
+		}
+		if domain != "" && !manifestMatchesDomain(raw, domain) {
+			continue
+		}
+		matchingManifests[oid] = true
+		matchingPubs[pubID] = true
+		if cid != "" {
+			matchingContents[cid] = true
+		}
+		var peek struct {
+			Content struct {
+				TreeObjectID string `json:"tree_object_id"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(raw, &peek) == nil && peek.Content.TreeObjectID != "" {
+			matchingTrees[peek.Content.TreeObjectID] = true
+		}
+	}
+	if err := mRows.Err(); err != nil {
+		_ = mRows.Close()
+		return nil, false, err
+	}
+	_ = mRows.Close()
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT l.cursor, l.object_id, l.object_type, l.received_at, o.publisher_id, o.content_id, o.jcs_json
 		FROM oap_sync_log l
 		JOIN oap_objects o ON o.object_id = l.object_id
 		WHERE l.cursor > ?
-	`
-	args := []any{afterCursor}
-
-	if len(filterTypes) > 0 {
-		placeholders := make([]string, len(filterTypes))
-		for i, ft := range filterTypes {
-			placeholders[i] = "?"
-			args = append(args, strings.TrimSpace(ft))
-		}
-		query += ` AND l.object_type IN (` + strings.Join(placeholders, ",") + `)`
-	}
-	query += ` ORDER BY l.cursor ASC LIMIT ?`
-	args = append(args, limit+1)
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
+		ORDER BY l.cursor ASC
+	`, afterCursor)
 	if err != nil {
 		return nil, false, err
 	}
 	defer rows.Close()
 
 	var out []SyncRow
+	hasMore := false
 	for rows.Next() {
 		var r SyncRow
-		if err := rows.Scan(&r.Cursor, &r.ObjectID, &r.ObjectType, &r.ReceivedAt, &r.JCSBytes); err != nil {
+		var pubID, cid string
+		if err := rows.Scan(&r.Cursor, &r.ObjectID, &r.ObjectType, &r.ReceivedAt, &pubID, &cid, &r.JCSBytes); err != nil {
 			return nil, false, err
+		}
+		if len(allowedTypes) > 0 && !allowedTypes[r.ObjectType] {
+			continue
+		}
+
+		keep := false
+		switch r.ObjectType {
+		case "keyset":
+			if domain != "" {
+				keep = matchingPubs[pubID]
+			} else {
+				keep = strings.HasPrefix(pubID, pubPrefix)
+			}
+		case "tree":
+			keep = matchingTrees[r.ObjectID] || (cid != "" && matchingContents[cid])
+		case "manifest":
+			keep = matchingManifests[r.ObjectID]
+		case "event":
+			if pubPrefix != "" && !strings.HasPrefix(pubID, pubPrefix) {
+				keep = false
+			} else if domain != "" {
+				keep = matchingPubs[pubID]
+			} else {
+				keep = true
+			}
+		case "location":
+			if pubPrefix != "" && !strings.HasPrefix(pubID, pubPrefix) {
+				keep = false
+			} else if domain != "" {
+				keep = cid != "" && matchingContents[cid] && matchingPubs[pubID]
+			} else {
+				keep = true
+			}
+		case "checkpoint":
+			keep = pubPrefix == "" && domain == ""
+		}
+
+		if !keep {
+			continue
+		}
+		if len(out) == limit {
+			hasMore = true
+			break
 		}
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, false, err
 	}
-	hasMore := false
-	if len(out) > limit {
-		hasMore = true
-		out = out[:limit]
-	}
 	return out, hasMore, nil
+}
+
+func manifestMatchesDomain(rawManifestJCS []byte, domain string) bool {
+	norm := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), "oap.")
+	if norm == "" {
+		return true
+	}
+	var peek struct {
+		LogicalItemID string `json:"logical_item_id"`
+		Metadata      struct {
+			Extensions map[string]json.RawMessage `json:"extensions"`
+		} `json:"metadata"`
+	}
+	if json.Unmarshal(rawManifestJCS, &peek) != nil {
+		return false
+	}
+	for extKey := range peek.Metadata.Extensions {
+		lowerKey := strings.ToLower(extKey)
+		if lowerKey == "oap."+norm || strings.HasPrefix(lowerKey, "oap."+norm+"@") {
+			return true
+		}
+	}
+	return strings.HasPrefix(strings.ToLower(peek.LogicalItemID), "oap-item:"+norm+":")
+}
+
+// RecordPeerProvenance records local originating-peer provenance for objectID
+// outside the publisher's signed JCS bytes (oap.http-sync@0.6 §5.4).
+func (s *Store) RecordPeerProvenance(ctx context.Context, objectID, sourcePeerOrigin, sourceNodeID string, receivedAt int64) error {
+	if receivedAt <= 0 {
+		receivedAt = time.Now().Unix()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR REPLACE INTO oap_peer_provenance
+			(object_id, source_peer_origin, source_node_id, received_at)
+		VALUES (?, ?, ?, ?)
+	`, objectID, strings.TrimRight(sourcePeerOrigin, "/"), sourceNodeID, receivedAt)
+	return err
+}
+
+// ListPeerProvenance returns all recorded originating peers for objectID.
+func (s *Store) ListPeerProvenance(ctx context.Context, objectID string) ([]PeerProvenance, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT object_id, source_peer_origin, source_node_id, received_at
+		FROM oap_peer_provenance
+		WHERE object_id = ?
+		ORDER BY received_at ASC, source_peer_origin ASC
+	`, objectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PeerProvenance
+	for rows.Next() {
+		var p PeerProvenance
+		if err := rows.Scan(&p.ObjectID, &p.SourcePeerOrigin, &p.SourceNodeID, &p.ReceivedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // PutCheckpoint stores a verified checkpoint header, CBOR snapshot bundle,
